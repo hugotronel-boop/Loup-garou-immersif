@@ -20,6 +20,16 @@ physique reste au centre : l'application assiste le narrateur, elle ne le rempla
   direction artistique « livre de contes ancien » : parchemin, or vieilli,
   médaillons gravés, peintures originales.
 
+## Jouer
+
+`index.html` à la racine du dépôt est une version autonome du jeu en un seul
+fichier (interface, images et polices incluses, aucune requête externe) : il
+suffit de l'ouvrir dans un navigateur, ou de le servir via GitHub Pages.
+Les parties sont enregistrées dans le navigateur (localStorage) ; narrateur et
+projection se synchronisent entre deux onglets ou fenêtres du même navigateur
+sur le même appareil. Les modes un seul appareil et sans écran fonctionnent
+aussi.
+
 ## Structure
 
 - `client/src/` — interface React/TypeScript (narrateur, projection, table)
