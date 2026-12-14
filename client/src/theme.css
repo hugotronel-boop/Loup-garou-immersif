@@ -1,0 +1,701 @@
+/* Self-hosted typefaces (OFL-licensed woff2, latin subsets) — the storybook
+   typography must never depend on a network fetch. */
+@font-face {
+  font-family: "IM Fell English";
+  src: url("./assets/fonts/im-fell-english-400.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "IM Fell English";
+  src: url("./assets/fonts/im-fell-english-400-italic.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: "IM Fell English SC";
+  src: url("./assets/fonts/im-fell-english-sc-400.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Spectral";
+  src: url("./assets/fonts/spectral-400.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Spectral";
+  src: url("./assets/fonts/spectral-500.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Spectral";
+  src: url("./assets/fonts/spectral-600.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Spectral";
+  src: url("./assets/fonts/spectral-400-italic.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Spectral";
+  src: url("./assets/fonts/spectral-500-italic.woff2") format("woff2");
+  font-weight: 500;
+  font-style: italic;
+  font-display: swap;
+}
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@custom-variant tv (&:where([data-hatch-target="tv"], [data-hatch-target="tv"] *));
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --text-4xl: 36px;
+  --text-4xl--line-height: 40px;
+  --text-5xl: 48px;
+  --text-5xl--line-height: 52px;
+  --font-display: "IM Fell English", "Georgia", serif;
+  --font-body: "Spectral", "Georgia", serif;
+}
+
+:root {
+  color-scheme: dark;
+  /* Candlelit plum-black, parchment and aged gold — a printed storybook, not a dashboard. */
+  --bg: #080716;
+  --surface: #141126;
+  --surface-2: #1d1836;
+  --text: #ece1c6;
+  --dim: #a79c86;
+  --border: #38304f;
+  --accent: #c9a24b;
+  --accent-hi: #e3c169;
+  --on-accent: #221806;
+  --blood: #a83226;
+  --parchment: #ece1c6;
+  --radius: 12px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-2);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+html, body {
+  background: var(--bg);
+}
+
+body {
+  font-family: var(--font-body);
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+/* Small-caps display face for kickers, labels and seals (IM Fell English SC). */
+.font-sc {
+  font-family: "IM Fell English SC", "IM Fell English", "Georgia", serif;
+  letter-spacing: 0.04em;
+}
+
+/* ---------------------------------------------------------------- panels */
+
+/* A storybook panel: layered plum gradient, hairline gold edge, soft inner light. */
+.panel {
+  position: relative;
+  border-radius: 18px;
+  border: 1px solid #453a5e;
+  background:
+    linear-gradient(168deg, rgba(227, 193, 105, 0.055), rgba(227, 193, 105, 0) 42%),
+    linear-gradient(180deg, #181331, #100d22);
+  box-shadow:
+    inset 0 1px 0 rgba(236, 225, 198, 0.07),
+    inset 0 0 0 4px rgba(8, 7, 22, 0.35),
+    0 18px 40px -18px rgba(0, 0, 0, 0.75);
+}
+
+/* Engraved double frame inside a hero / chapter block. */
+.frame-engraved {
+  position: relative;
+}
+.frame-engraved::before {
+  content: "";
+  position: absolute;
+  inset: 7px;
+  border: 1px solid rgba(201, 162, 75, 0.35);
+  border-radius: 12px;
+  pointer-events: none;
+}
+
+/* Parchment-grain texture overlay (SVG turbulence, very low opacity). */
+.texture-grain {
+  position: relative;
+}
+.texture-grain::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0.05;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.6'/%3E%3C/svg%3E");
+}
+
+/* --------------------------------------------------------------- buttons */
+
+.btn-primary {
+  background: linear-gradient(180deg, #e0bd63, #bd9034);
+  border: 1px solid #7d5f1e;
+  color: var(--on-accent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 244, 214, 0.55),
+    inset 0 -2px 0 rgba(90, 64, 10, 0.35),
+    0 10px 24px -10px rgba(201, 162, 75, 0.55);
+}
+.btn-primary:disabled {
+  background: linear-gradient(180deg, #4a4260, #37304d);
+  border-color: #2c2540;
+  /* Assez clair pour rester lisible (le libellé dit pourquoi le bouton
+     attend : « Compte d'abord les voix »…), sans redevenir doré. */
+  color: #c3b9d6;
+  box-shadow: none;
+}
+
+/* Anneau de focus visible partout — téléphone du narrateur compris,
+   pas seulement la projection et le vote : navigation au clavier ou à
+   la télécommande, on doit toujours voir où l'on est. Les écrans qui
+   posent déjà leur propre anneau (focus:ring-4) le gardent. */
+:focus-visible {
+  outline: 3px solid var(--accent-hi);
+  outline-offset: 2px;
+}
+
+.btn-ghost {
+  background: linear-gradient(180deg, #1e1938, #161230);
+  border: 1px solid var(--border);
+  box-shadow: inset 0 1px 0 rgba(236, 225, 198, 0.06);
+}
+
+/* Cibles tactiles : 44 px minimum en hauteur, partout — en-tête du
+   narrateur, sceaux d'étape de la nuit, petits boutons des panneaux,
+   liens-son, boutons de la table… Les seules exceptions sont
+   explicites : les maisons de la table (min-h-0, zone tactile de
+   44 px en pseudo-élément) et les plaques TV denses (tv:min-h-0,
+   pilotées à la télécommande, pas au doigt). */
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2.75rem;
+  }
+  /* Le zoom pincé est autorisé (viewport sans user-scalable=no) pour
+     relire un texte en petit ; en revanche aucun double-toucher ne doit
+     zoomer au lieu d'agir — surtout sur les boutons d'avancement de la
+     projection et de la table. manipulation = défilement et pincé
+     autorisés, zoom double-toucher désactivé. Les maisons de la table
+     gardent leur touch-none / touch-manipulation propre (les classes
+     Tailwind priment sur ce sélecteur d'élément). */
+  button, [role="button"], select, summary, input, label {
+    touch-action: manipulation;
+  }
+  /* Quand le clavier virtuel s'ouvre, le navigateur fait défiler le
+     champ actif en vue : ces marges l'empêchent de le garer sous
+     l'en-tête collant ou sous la barre d'onglets fixe du narrateur,
+     bouton de validation compris. */
+  input, textarea, select {
+    scroll-margin-top: 6.5rem;
+    scroll-margin-bottom: 7.5rem;
+  }
+}
+
+/* Curseur de volume des ambiances : rail encre et or, pouce doré cerclé
+   comme un bouton de boîte à musique — pas le curseur système gris. */
+.volume-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 2.25rem;
+  background: transparent;
+  cursor: pointer;
+}
+.volume-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 999px;
+  border: 1px solid #453a5e;
+  background: linear-gradient(90deg, rgba(201, 162, 75, 0.55), rgba(201, 162, 75, 0.18));
+}
+.volume-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  margin-top: -8px;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid #7d5f1e;
+  background: radial-gradient(circle at 35% 30%, #f3dd9a, #c9a24b 70%);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
+}
+.volume-slider::-moz-range-track {
+  height: 6px;
+  border-radius: 999px;
+  border: 1px solid #453a5e;
+  background: linear-gradient(90deg, rgba(201, 162, 75, 0.55), rgba(201, 162, 75, 0.18));
+}
+.volume-slider::-moz-range-thumb {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: 1px solid #7d5f1e;
+  background: radial-gradient(circle at 35% 30%, #f3dd9a, #c9a24b 70%);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
+}
+
+/* ------------------------------------- appui long, sélection, glisser */
+
+/* Pendant la partie, le téléphone du narrateur est tenu à bout de bras
+   et la projection/table se manipulent à la souris : un appui long ou
+   un glisser ne doit ni sélectionner le texte des contrôles, ni ouvrir
+   la loupe / le menu contextuel iOS, ni traîner une image fantôme du
+   décor par-dessus la scène. La sélection reste possible là où elle
+   sert vraiment : champs de saisie (règle ci-dessous), journal du
+   narrateur et pages de référence (.selectable-text), règles et
+   personnages compris. Le pincé-zoom n'est pas touché (touch-action
+   reste manipulation), ni le glisser des maisons de la table (leurs
+   propres touch-none / select-none priment), ni le clavier et le
+   lecteur d'écran, qui lisent le DOM, pas la sélection. */
+@layer base {
+  button, [role="button"], select, summary, label {
+    -webkit-touch-callout: none;
+  }
+  button, [role="button"] {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  /* Aucune image ne se traîne : décor projeté, portraits, galerie.
+     -webkit-user-drag couvre Safari/Chrome ; draggable={false} est
+     posé sur les <img> pour Firefox, qui ignore cette propriété. */
+  img {
+    -webkit-user-drag: none;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  /* Saisir, corriger, coller : la sélection dans les champs reste
+     entière, y compris sur les surfaces publiques (note du Pyromane). */
+  input, textarea, select {
+    -webkit-user-select: text;
+    user-select: text;
+  }
+}
+
+/* Surfaces de jeu entières : écran du narrateur en partie, projection,
+   table, écran collectif. Rien ne s'y sélectionne par accident ; les
+   champs de saisie et les zones .selectable-text (journal) restent
+   copiables. */
+.game-surface, .public-surface {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.game-surface input, .game-surface textarea, .game-surface select,
+.public-surface input, .public-surface textarea, .public-surface select {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+.selectable-text, .selectable-text * {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+.selectable-text button, .selectable-text [role="button"] {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* ------------------------------------------------------------- projection */
+
+@keyframes scene-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.scene-layer {
+  animation: scene-in 2.2s ease-out both;
+}
+
+/* Very slow drift so the projected painting feels alive, never busy. */
+@keyframes kenburns {
+  from { transform: scale(1.001) translate(0, 0); }
+  to { transform: scale(1.07) translate(-0.7%, -1%); }
+}
+.kenburns {
+  animation: kenburns 46s ease-in-out infinite alternate;
+}
+
+@keyframes rise-in {
+  from { opacity: 0; transform: translateY(16px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.rise-in {
+  animation: rise-in 1s ease-out both;
+}
+
+@keyframes mist-drift {
+  from { transform: translateX(-6%); }
+  to { transform: translateX(6%); }
+}
+.mist {
+  animation: mist-drift 26s ease-in-out infinite alternate;
+}
+.mist-slow {
+  animation: mist-drift 41s ease-in-out infinite alternate-reverse;
+}
+
+@keyframes moon-pulse {
+  0%, 100% { opacity: 0.6; }
+  50% { opacity: 1; }
+}
+.moon-pulse {
+  animation: moon-pulse 4.5s ease-in-out infinite;
+}
+
+@keyframes flicker {
+  0%, 100% { opacity: 1; }
+  42% { opacity: 0.82; }
+  58% { opacity: 0.95; }
+  74% { opacity: 0.86; }
+}
+.flicker {
+  animation: flicker 3.2s ease-in-out infinite;
+}
+
+/* Sound-on indicator: three little bars, like a music-box mechanism. */
+@keyframes eq-bar {
+  0%, 100% { transform: scaleY(0.35); }
+  50% { transform: scaleY(1); }
+}
+.eq-bar {
+  transform-origin: bottom;
+  animation: eq-bar 0.9s ease-in-out infinite;
+}
+
+/* ------------------------------------------------- village sur la table */
+
+/* A villager token gliding across the plaza: a long, soft ease so it
+   drifts rather than lurches, and fades as it slips into its house. */
+.token-move {
+  transition:
+    left 3.4s cubic-bezier(0.4, 0.02, 0.22, 1),
+    top 3.4s cubic-bezier(0.4, 0.02, 0.22, 1),
+    opacity 1.2s ease;
+  will-change: left, top;
+}
+
+/* The figure turns to face its walking direction, never snapping. */
+.token-facing {
+  transition: transform 0.55s cubic-bezier(0.45, 0, 0.3, 1);
+}
+
+/* A villager's gentle walk: a soft rise and sway from the feet, like a
+   storybook figure toddling across the square. */
+@keyframes token-bob {
+  0%, 100% { transform: translateY(0) rotate(-1.6deg); }
+  25% { transform: translateY(-2.6px) rotate(0deg); }
+  50% { transform: translateY(0) rotate(1.6deg); }
+  75% { transform: translateY(-2.6px) rotate(0deg); }
+}
+.token-bob {
+  transform-origin: 50% 94%;
+  animation: token-bob 0.95s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+
+/* Chimney smoke puffs rising over the rooftops. */
+@keyframes smoke-rise {
+  0% { transform: translate(0, 0) scale(0.55); opacity: 0; }
+  25% { opacity: 0.5; }
+  100% { transform: translate(7px, -26px) scale(1.5); opacity: 0; }
+}
+.smoke-puff {
+  animation: smoke-rise 4.6s ease-out infinite;
+}
+
+/* Fireflies wandering the night village. */
+@keyframes firefly-drift {
+  0%, 100% { transform: translate(0, 0); opacity: 0.15; }
+  30% { opacity: 0.95; }
+  55% { transform: translate(14px, -10px); opacity: 0.35; }
+  80% { opacity: 0.85; }
+}
+.firefly {
+  animation: firefly-drift 7s ease-in-out infinite;
+}
+
+@keyframes star-twinkle {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 0.95; }
+}
+.star-twinkle {
+  animation: star-twinkle 3.8s ease-in-out infinite;
+}
+
+/* The Seer's card, laid before the probed player, turning over to reveal
+   the role: the back pivots edge-on, then the portrait face unfolds.
+   Two half-flips with a face swap at the edge — no backface tricks. */
+@keyframes seer-card-back {
+  0% { transform: rotateY(0deg) translateY(14px) scale(0.72); opacity: 0; }
+  16% { opacity: 1; }
+  48% { transform: rotateY(88deg) translateY(-6px) scale(0.96); opacity: 1; }
+  52%, 100% { transform: rotateY(88deg) translateY(-6px) scale(0.96); opacity: 0; }
+}
+@keyframes seer-card-front {
+  0%, 48% { transform: rotateY(-88deg) translateY(-6px) scale(0.96); opacity: 0; }
+  54% { opacity: 1; }
+  100% { transform: rotateY(0deg) translateY(0) scale(1); opacity: 1; }
+}
+.seer-card-back {
+  animation: seer-card-back 1.7s cubic-bezier(0.22, 0.9, 0.3, 1) 0.35s both;
+}
+.seer-card-front {
+  animation: seer-card-front 1.7s cubic-bezier(0.22, 0.9, 0.3, 1) 0.35s both;
+}
+
+/* Pulsing ring marking a designated house (victim, protected, charmed…). */
+@keyframes marker-ring {
+  0% { transform: translate(-50%, -50%) scale(0.72); opacity: 0.85; }
+  100% { transform: translate(-50%, -50%) scale(1.45); opacity: 0; }
+}
+.marker-ring {
+  animation: marker-ring 1.9s ease-out infinite;
+}
+
+@keyframes lamp-glow {
+  0%, 100% { opacity: 0.75; }
+  50% { opacity: 1; }
+}
+.lamp-glow {
+  animation: lamp-glow 3.4s ease-in-out infinite;
+}
+
+/* Curseur effacé après inactivité sur les écrans publics (projection,
+   table, écran collectif — voir useIdleCursor) : le pointeur disparaît
+   du tableau, y compris sur les maisons et boutons qui posent leur
+   propre curseur. Le moindre mouvement le ramène. */
+.cursor-idle, .cursor-idle * {
+  cursor: none !important;
+}
+
+/* ------------------------------------------------ contraste forcé */
+
+/* Mode contraste forcé du système (ex. contraste élevé Windows sur
+   l'ordinateur du projecteur) : le système impose sa palette — fonds,
+   ombres et dégradés sont retirés, les plaques deviennent des blocs
+   Canvas et les textes CanvasText, les boutons ButtonFace/ButtonText,
+   donc lisibles. Ce qui cassait vraiment : l'anneau de focus (posé en
+   box-shadow avec outline retiré, donc invisible une fois l'ombre
+   forcée à none) et l'état sélectionné (que la couleur de fond). On
+   rend un vrai contour au focus et un contour Highlight aux états
+   sélectionnés ; le rendu normal n'est pas touché. */
+@media (forced-colors: active) {
+  /* Sélectionné : un contour, pas seulement une couleur — prénoms de
+     plaque, bascules, mode d'affichage, sceau d'étape courant,
+     maison choisie sur la table. */
+  [aria-pressed="true"],
+  [aria-checked="true"],
+  [aria-selected="true"] {
+    outline: 3px solid Highlight;
+    outline-offset: -3px;
+  }
+  /* Focus : contour réel, par-dessus les outline-none des anneaux
+     Tailwind dont l'ombre disparaît dans ce mode. */
+  :focus-visible {
+    outline: 3px solid Highlight !important;
+    outline-offset: 2px;
+  }
+  /* Bouton désactivé : GrayText le dit déjà ; l'opacité en plus
+     rendait le libellé (qui explique pourquoi il attend) illisible. */
+  button:disabled {
+    opacity: 1;
+  }
+  /* Curseur de volume sur mesure (appearance: none) : retour au
+     contrôle natif, que le système sait peindre dans sa palette. */
+  .volume-slider {
+    -webkit-appearance: auto;
+    appearance: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scene-layer, .rise-in, .moon-pulse, .kenburns, .mist, .mist-slow, .flicker, .eq-bar,
+  .token-bob, .smoke-puff, .firefly, .star-twinkle, .marker-ring, .lamp-glow {
+    animation: none;
+  }
+  .token-move, .token-facing {
+    transition: opacity 0.3s ease;
+  }
+  .seer-card-back, .seer-card-front {
+    animation-duration: 0.01s;
+    animation-delay: 0s;
+  }
+  /* Toutes les autres transitions (enfoncement des boutons, zoom des
+     images de la galerie, fondu jour/nuit de la table, maisons qui
+     grossissent au survol…) deviennent quasi instantanées : le
+     changement d'état reste visible, le mouvement disparaît. */
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ------------------------------------------------------------ impression */
+
+/* Imprimer depuis le navigateur ne sert qu'aux pages de référence —
+   Texte du narrateur, Règles, Personnages (.print-reference) : fond
+   clair, texte sombre, navigation et boutons masqués, un chapitre par
+   page, titres jamais orphelins en bas de page, portraits réduits et
+   désaturés pour ne pas vider la cartouche. Tout autre écran (partie
+   en cours, registre des rôles, nuit, projection, table, collectif)
+   n'imprime rien d'autre qu'un mot d'explication : une impression
+   accidentelle depuis l'écran projeté ou le téléphone ne doit jamais
+   devenir une fuite de secrets sur papier. Aucun bouton « Imprimer »
+   dans l'application : window.print() ne fonctionne pas dans le cadre
+   de l'application, c'est le navigateur qui imprime (Ctrl/Cmd+P). */
+@media print {
+  @page {
+    margin: 16mm 14mm;
+  }
+
+  html, body {
+    background: #fff !important;
+  }
+
+  /* Le conteneur de l'application défile à l'écran (hauteur figée,
+     overflow) : à l'impression il doit laisser le document entier
+     s'écouler sur autant de pages qu'il faut, sans rien tronquer. */
+  .hatch-space-root, [data-generated-space-root] {
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    position: static !important;
+  }
+
+  /* Hors pages de référence : rien de la partie ne part sur papier. */
+  body:not(:has(.print-reference)) .hatch-space-root {
+    display: none !important;
+  }
+  body:not(:has(.print-reference))::after {
+    content: "Loup-Garou Immersif — l'impression est réservée aux pages de référence : Texte du narrateur, Règles du jeu, Personnages & pouvoirs. Les écrans de partie ne s'impriment pas, pour que les secrets du narrateur ne partent jamais sur papier par accident.";
+    display: block;
+    max-width: 32em;
+    margin: 3em auto;
+    font-family: "Spectral", "Georgia", serif;
+    font-size: 12pt;
+    line-height: 1.6;
+    color: #1c1913;
+  }
+
+  .print-reference {
+    min-height: 0 !important;
+    background: #fff !important;
+    color: #1c1913 !important;
+    font-size: 11pt;
+  }
+  /* Le livre de contes est sombre et doré à l'écran ; sur papier tout
+     redevient encre sombre sur fond blanc, sans ombre ni dégradé. */
+  .print-reference * {
+    color: #1c1913 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    text-shadow: none !important;
+    border-color: #b8b0a0 !important;
+    animation: none !important;
+    transition: none !important;
+  }
+  .print-reference main {
+    max-width: none !important;
+    padding: 0 !important;
+  }
+  /* Navigation, sommaire, recherches, filtres, boutons de retour :
+     rien d'interactif ne part sur papier. */
+  .print-reference .no-print,
+  .print-reference header,
+  .print-reference nav,
+  .print-reference button,
+  .print-reference input,
+  .print-reference select,
+  .print-reference textarea {
+    display: none !important;
+  }
+  .print-reference .panel {
+    border: 1px solid #c9c2b2 !important;
+    border-radius: 6px;
+  }
+  .print-reference .texture-grain::after {
+    display: none !important;
+  }
+  /* Un chapitre par page — sauf le premier, qui suit l'introduction —
+     et jamais un titre seul en bas de page. */
+  .print-reference .print-chapter {
+    break-before: page;
+  }
+  .print-reference .print-chapter:first-of-type {
+    break-before: auto;
+  }
+  .print-reference h1, .print-reference h2, .print-reference h3 {
+    break-after: avoid;
+    break-inside: avoid;
+  }
+  .print-reference p, .print-reference li {
+    orphans: 3;
+    widows: 3;
+  }
+  /* Fiches de rôle et passages de nuit : gardés d'un bloc quand ils
+     tiennent sur une page, coupés proprement sinon. */
+  .print-reference .print-card {
+    break-inside: avoid;
+  }
+  .print-reference .print-passage {
+    break-inside: avoid;
+  }
+  /* Les phrases à dire restent repérables sans fond sombre : un filet
+     doré pâle à gauche, comme une marge annotée. */
+  .print-reference .print-say {
+    border-left: 2.5px solid #a8894a !important;
+    border-radius: 0 !important;
+  }
+  /* Portraits : petits et désaturés — reconnaissables, sans gaspiller
+     l'encre (chaque portrait revient aux chapitres de nuit et en
+     référence). Les médaillons gravés des règles restent tels quels. */
+  .print-reference .role-portrait {
+    width: 52px !important;
+    height: 52px !important;
+    border-radius: 8px !important;
+  }
+  .print-reference .role-portrait img {
+    filter: grayscale(55%) contrast(1.05);
+  }
+}
