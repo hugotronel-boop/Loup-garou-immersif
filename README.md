@@ -11,9 +11,11 @@ physique reste au centre : l'application assiste le narrateur, elle ne le rempla
 - **Projection publique synchronisée** (vidéoprojecteur / TV) : décors peints,
   portraits des rôles, tours de nuit interactifs jouables directement sur l'écran
   projeté, vote de jour complet.
-- **Projecteur sur la table** : le village de Thiercelieux vu du dessus, une maison
-  devant chaque joueur ; les villageois rentrent chez eux la nuit, les rôles
-  réveillés sortent avec leur lanterne, tout se joue en touchant les maisons.
+- **Projecteur sur la table** : le village de Thiercelieux en 3D stylisée façon
+  peint, vu du dessus, une maison devant chaque joueur ; les villageois se
+  promènent le jour et rentrent chez eux la nuit, les rôles réveillés sortent
+  avec leur lanterne, tout se joue en touchant les maisons. Ambiances et sons
+  d'événements (loups, cloches, aube…) accompagnent la partie.
 - **Un seul appareil** (écran collectif verrouillé par code pour les secrets du
   narrateur) et **sans écran** (carnet secret du narrateur) pour jouer sans projecteur.
 - 31 personnages actifs d'après les règles officielles « Le Pacte » (Asmodée),
@@ -22,13 +24,19 @@ physique reste au centre : l'application assiste le narrateur, elle ne le rempla
 
 ## Jouer
 
-`index.html` à la racine du dépôt est une version autonome du jeu en un seul
-fichier (interface, images et polices incluses, aucune requête externe) : il
-suffit de l'ouvrir dans un navigateur, ou de le servir via GitHub Pages.
-Les parties sont enregistrées dans le navigateur (localStorage) ; narrateur et
-projection se synchronisent entre deux onglets ou fenêtres du même navigateur
-sur le même appareil. Les modes un seul appareil et sans écran fonctionnent
-aussi.
+La version jouable est en ligne sur GitHub Pages :
+**https://hugotronel-boop.github.io/Loup-garou-immersif/**
+`index.html` à la racine du dépôt charge `app.js`, `app.css` et les fichiers
+`assets-*.js` (images, sons, modèles 3D et polices embarqués, aucune requête
+externe) : on peut aussi ouvrir l'ensemble dans un navigateur en gardant les
+fichiers côte à côte. Les parties sont enregistrées dans le navigateur
+(localStorage) ; narrateur et projection se synchronisent entre deux onglets
+ou fenêtres du même navigateur sur le même appareil — un téléphone narrateur
+et un ordinateur de projection séparés ne se synchronisent pas dans cette
+version statique. Les modes un seul appareil et sans écran fonctionnent aussi.
+
+Cette copie est une photo du jeu au **18 décembre 2026** : elle ne se met pas
+à jour toute seule quand l'application d'origine évolue.
 
 ## Structure
 
