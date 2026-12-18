@@ -227,12 +227,12 @@ body {
      l'en-tête collant ou sous la barre d'onglets fixe du narrateur,
      bouton de validation compris. */
   input, textarea, select {
-    scroll-margin-top: 6.5rem;
+    scroll-margin-top: calc(var(--twsa-safe-area-inset-top, 0px) + 6.5rem);
     scroll-margin-bottom: 7.5rem;
   }
 }
 
-/* Curseur de volume des ambiances : rail encre et or, pouce doré cerclé
+/* Curseur de volume des sons de la table : rail encre et or, pouce doré cerclé
    comme un bouton de boîte à musique — pas le curseur système gris. */
 .volume-slider {
   -webkit-appearance: none;
@@ -393,44 +393,46 @@ body {
   animation: flicker 3.2s ease-in-out infinite;
 }
 
-/* Sound-on indicator: three little bars, like a music-box mechanism. */
-@keyframes eq-bar {
-  0%, 100% { transform: scaleY(0.35); }
-  50% { transform: scaleY(1); }
-}
-.eq-bar {
-  transform-origin: bottom;
-  animation: eq-bar 0.9s ease-in-out infinite;
-}
-
 /* ------------------------------------------------- village sur la table */
 
-/* A villager token gliding across the plaza: a long, soft ease so it
-   drifts rather than lurches, and fades as it slips into its house. */
+/* A villager token gliding across the plaza: a long, even ease so it
+   drifts at a steady pace rather than surging then crawling at every
+   new wander target, and fades as it slips into its house. No sway
+   of its own — any bobbing reads as up-and-down trembling. */
 .token-move {
   transition:
-    left 3.4s cubic-bezier(0.4, 0.02, 0.22, 1),
-    top 3.4s cubic-bezier(0.4, 0.02, 0.22, 1),
+    left 4.2s cubic-bezier(0.45, 0.05, 0.35, 1),
+    top 4.2s cubic-bezier(0.45, 0.05, 0.35, 1),
     opacity 1.2s ease;
   will-change: left, top;
+}
+
+/* Rentrer chez soi entre deux rôles de la nuit : pas pressé, comme
+   sur la table 3D (RETURN_HOME_HURRY dans characters3d.ts) — le
+   retour prend environ deux fois et demie moins de temps que la
+   balade, effacement à la porte compris. La classe n'est posée que
+   quand le personnage rentre (invisible) ; dès qu'il ressort, la
+   transition de promenade reprend. */
+.token-move.token-return-home {
+  transition:
+    left 1.7s cubic-bezier(0.45, 0.05, 0.35, 1),
+    top 1.7s cubic-bezier(0.45, 0.05, 0.35, 1),
+    opacity 0.7s ease;
+}
+
+/* Fantôme du village vectoriel : flottement lent au-dessus du sol,
+   jamais un pas — il dérive pendant que le jeton glisse. */
+@keyframes ghost-float {
+  0%, 100% { transform: translateY(-2.5%); }
+  50% { transform: translateY(-8%); }
+}
+.ghost-float {
+  animation: ghost-float 3.4s ease-in-out infinite;
 }
 
 /* The figure turns to face its walking direction, never snapping. */
 .token-facing {
   transition: transform 0.55s cubic-bezier(0.45, 0, 0.3, 1);
-}
-
-/* A villager's gentle walk: a soft rise and sway from the feet, like a
-   storybook figure toddling across the square. */
-@keyframes token-bob {
-  0%, 100% { transform: translateY(0) rotate(-1.6deg); }
-  25% { transform: translateY(-2.6px) rotate(0deg); }
-  50% { transform: translateY(0) rotate(1.6deg); }
-  75% { transform: translateY(-2.6px) rotate(0deg); }
-}
-.token-bob {
-  transform-origin: 50% 94%;
-  animation: token-bob 0.95s cubic-bezier(0.45, 0, 0.55, 1) infinite;
 }
 
 /* Chimney smoke puffs rising over the rooftops. */
@@ -500,6 +502,52 @@ body {
   animation: lamp-glow 3.4s ease-in-out infinite;
 }
 
+/* Bulle de discussion des villageois qui se croisent le jour :
+   parchemin ovale à liseré doré, petite queue vers la tête, trois
+   points qui se relaient — ils discutent 2 secondes, puis repartent.
+   La position (left/top) suit la tête en DOM direct ; le transform
+   ne sert qu'au centrage et à l'apparition. */
+@keyframes chat-bubble-in {
+  from { opacity: 0; transform: translate(-50%, calc(-100% - 2px)) scale(0.72); }
+  to { opacity: 1; transform: translate(-50%, calc(-100% - 10px)) scale(1); }
+}
+.chat-bubble {
+  transform: translate(-50%, calc(-100% - 10px));
+  border-radius: 999px;
+  border: 1.5px solid #a8894a;
+  background: linear-gradient(180deg, #f7efdb, #eadfc4);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 252, 240, 0.9),
+    0 8px 20px rgba(8, 7, 22, 0.45);
+  animation: chat-bubble-in 0.28s cubic-bezier(0.22, 0.9, 0.3, 1) both;
+}
+.chat-bubble::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -5px;
+  width: 10px;
+  height: 10px;
+  transform: translateX(-50%) rotate(45deg);
+  border-right: 1.5px solid #a8894a;
+  border-bottom: 1.5px solid #a8894a;
+  background: #eadfc4;
+  border-bottom-right-radius: 2px;
+}
+@keyframes chat-dot {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.45; }
+  30% { transform: translateY(-0.45em); opacity: 1; }
+}
+.chat-dot {
+  position: relative;
+  z-index: 1;
+  width: 0.85em;
+  height: 0.85em;
+  border-radius: 999px;
+  background: #4a3a5e;
+  animation: chat-dot 1.05s ease-in-out infinite;
+}
+
 /* Curseur effacé après inactivité sur les écrans publics (projection,
    table, écran collectif — voir useIdleCursor) : le pointeur disparaît
    du tableau, y compris sur les maisons et boutons qui posent leur
@@ -549,11 +597,12 @@ body {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .scene-layer, .rise-in, .moon-pulse, .kenburns, .mist, .mist-slow, .flicker, .eq-bar,
-  .token-bob, .smoke-puff, .firefly, .star-twinkle, .marker-ring, .lamp-glow {
+  .scene-layer, .rise-in, .moon-pulse, .kenburns, .mist, .mist-slow, .flicker,
+  .smoke-puff, .firefly, .star-twinkle, .marker-ring, .lamp-glow, .rules-card-content,
+  .chat-bubble, .chat-dot, .ghost-float {
     animation: none;
   }
-  .token-move, .token-facing {
+  .token-move, .token-move.token-return-home, .token-facing {
     transition: opacity 0.3s ease;
   }
   .seer-card-back, .seer-card-front {
@@ -605,6 +654,13 @@ body {
 
   /* Hors pages de référence : rien de la partie ne part sur papier. */
   body:not(:has(.print-reference)) .hatch-space-root {
+    display: none !important;
+  }
+  /* Le portail « Placer les joueurs » vit sous body, hors de
+     .hatch-space-root : sans ce masquage global, le village, les
+     prénoms et une éventuelle annonce/carte de la Voyante partaient
+     sur papier. Aucun portail de partie ne s'imprime, jamais. */
+  .no-print-portal {
     display: none !important;
   }
   body:not(:has(.print-reference))::after {
@@ -697,5 +753,205 @@ body {
   }
   .print-reference .role-portrait img {
     filter: grayscale(55%) contrast(1.05);
+  }
+}
+
+/* Roulette des parties enregistrées (accueil) : défilement horizontal
+   au doigt ou à la molette, cartes qui s'aimantent au centre, barre de
+   défilement discrète en or vieilli plutôt que grise système. */
+.games-roulette {
+  scroll-padding-inline: 1rem;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #453a5e transparent;
+}
+.games-roulette::-webkit-scrollbar {
+  height: 6px;
+}
+.games-roulette::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: #453a5e;
+}
+.games-roulette::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Roulette de l'accueil : quand Tab amène un bouton de carte au focus,
+   le navigateur laisse une marge autour de lui au lieu de le garer
+   contre le bord (sous le fondu) ; la carte focalisée se centre. */
+.games-roulette > li {
+  scroll-margin-inline: 1rem;
+}
+.games-roulette button {
+  scroll-margin-inline: 2.75rem;
+}
+
+/* Roulette des règles : même marge de focus que l'accueil. */
+.games-roulette > section {
+  scroll-margin-inline: 1rem;
+}
+
+/* Règles : les marges latérales centrent exactement chaque case
+   (86vw, plafonnée à 420px) dans la roulette, première et dernière
+   comprises. */
+.rules-roulette {
+  padding-inline: max(1rem, calc((100% - min(86vw, 420px)) / 2));
+}
+
+/* Règles : seule la case en face est ouverte ; les autres, refermées
+   sur leur titre, s'effacent légèrement pour guider l'œil. La hauteur
+   fixe (posée dans le JSX) évite tout saut pendant le swipe. */
+.rules-card {
+  transition: opacity 0.35s ease;
+}
+.rules-card:has(> h2 [aria-expanded="false"]) {
+  opacity: 0.55;
+}
+
+/* Le texte d'une case défile dans la case, pas dans la page :
+   overscroll-contain (classe Tailwind) coupe l'enchaînement vers la
+   page aux extrémités, et le geste horizontal reste libre de faire
+   tourner la roulette même en partant du texte. */
+.rules-card-content {
+  touch-action: pan-x pan-y;
+  scrollbar-width: thin;
+  scrollbar-color: #6b5a33 transparent;
+  animation: rules-content-in 0.45s ease-out both;
+}
+.rules-card-content::-webkit-scrollbar {
+  width: 5px;
+}
+.rules-card-content::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: #6b5a33;
+}
+.rules-card-content::-webkit-scrollbar-track {
+  background: transparent;
+}
+@keyframes rules-content-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* Impression des règles : la roulette redevient une pile de chapitres,
+   toutes les cases dépliées — le papier ne connaît pas les boutons. */
+@media print {
+  .print-reference .games-roulette {
+    display: block !important;
+    overflow: visible !important;
+    padding: 0 !important;
+  }
+  .print-reference .rules-card {
+    width: auto !important;
+    height: auto !important;
+    min-height: 0 !important;
+    margin-bottom: 1rem;
+    opacity: 1 !important;
+  }
+  .print-reference .rules-card-content {
+    display: block !important;
+    overflow: visible !important;
+  }
+  .print-reference .rules-card-title {
+    display: flex !important;
+  }
+  .print-reference .rules-card-chevron {
+    display: none !important;
+  }
+}
+
+/* Personnages : grandes cartes-portraits sur une même ligne, en
+   roulette. Les marges latérales centrent exactement chaque carte
+   (84vw, plafonnée à 380px), première et dernière comprises. */
+.roles-roulette {
+  padding-inline: max(1rem, calc((100% - min(84vw, 380px)) / 2));
+}
+
+/* La carte dont le texte est ouvert porte un liseré doré plein. */
+.role-card[data-open="true"] {
+  border-color: #c9a24b;
+}
+
+/* Impression des personnages : la roulette redevient une pile de
+   fiches, tous les textes dépliés — le papier ne connaît pas les
+   boutons, et le portrait plein cadre ne part pas sur papier. */
+@media print {
+  .print-reference .roles-roulette {
+    display: block !important;
+    overflow: visible !important;
+    padding: 0 !important;
+  }
+  .print-reference .role-card {
+    width: auto !important;
+    height: auto !important;
+    margin-bottom: 1rem;
+    overflow: visible !important;
+  }
+  .print-reference .role-card h2 {
+    position: static !important;
+  }
+  .print-reference .role-card-button {
+    display: block !important;
+    height: auto !important;
+    position: static !important;
+    text-align: left;
+  }
+  .print-reference .role-card-portrait,
+  .print-reference .role-card-gradient,
+  .print-reference .role-card-chevron {
+    display: none !important;
+  }
+  .print-reference .role-card-name {
+    position: static !important;
+    padding: 0 !important;
+  }
+  .print-reference .role-card-content {
+    display: block !important;
+    position: static !important;
+    overflow: visible !important;
+    margin-top: 0.35rem;
+    padding: 0 !important;
+    border: none !important;
+  }
+}
+
+/* Texte du narrateur : les sous-titres des chapitres sur une même
+   ligne, en roulette. Les marges latérales centrent exactement chaque
+   carte (86vw, plafonnée à 420px), première et dernière comprises. */
+.narrator-roulette {
+  padding-inline: max(1rem, calc((100% - min(86vw, 420px)) / 2));
+}
+
+/* Le chapitre dont le texte est ouvert porte un liseré doré plein. */
+.narrator-card[data-open="true"] {
+  border-color: #c9a24b;
+}
+
+/* Impression du texte du narrateur : la roulette redevient une pile de
+   chapitres, tous les textes dépliés — le papier ne connaît pas les
+   boutons, et la recherche du chapitre XI ne part pas sur papier. */
+@media print {
+  .print-reference .narrator-roulette {
+    display: block !important;
+    overflow: visible !important;
+    padding: 0 !important;
+  }
+  .print-reference .narrator-card {
+    width: auto !important;
+    height: auto !important;
+    margin-bottom: 1rem;
+    opacity: 1 !important;
+  }
+  .print-reference .narrator-card-content {
+    display: block !important;
+    max-height: none !important;
+    overflow: visible !important;
+  }
+  .print-reference .narrator-card-title {
+    display: flex !important;
+    min-height: 0 !important;
+  }
+  .print-reference .narrator-card-chevron {
+    display: none !important;
   }
 }

@@ -39,6 +39,13 @@ import troisFreres from "./assets/roles/trois_freres.jpg";
 import servante from "./assets/roles/servante.jpg";
 import sectaire from "./assets/roles/sectaire.jpg";
 import gitane from "./assets/roles/gitane.jpg";
+// Le Garde Champêtre n'est pas un personnage jouable (système des
+// bâtiments, pas encore géré) : son portrait ne sert qu'à la saisie du
+// rôle à l'attribution, pour que taper son nom se comporte exactement
+// comme taper n'importe quel rôle absent du paquet — carte reconnue,
+// affichée, puis refusée au moment de confirmer, sans révéler qu'il
+// est hors jeu. Il rejoindra le catalogue le jour des bâtiments.
+import gardeChampetre from "./assets/roles/garde_champetre.jpg";
 
 export const ROLE_ART: Record<string, string> = {
   loup_garou: loupGarou,
@@ -73,6 +80,7 @@ export const ROLE_ART: Record<string, string> = {
   servante,
   sectaire,
   gitane,
+  garde_champetre: gardeChampetre,
 };
 
 /** Portrait URL for a role id (the pre-rename « garde » alias resolves to the Salvateur), or null. */

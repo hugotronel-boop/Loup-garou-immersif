@@ -6,7 +6,7 @@
 // parsed back into the shared GameState shape.
 
 import { defineAction, z, type ActionsModule } from "@hatch/space-sdk";
-import { count, desc, eq } from "drizzle-orm";
+import { and, count, desc, eq, like } from "drizzle-orm";
 import * as schema from "./schema";
 
 const playerSchema = z.object({
@@ -348,8 +348,40 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
+// Coupe sur frontière de graphème, jamais au milieu d'un emoji ou d'un
+// accent combinant, sans dépasser la borne en unités UTF-16 — même
+// règle que côté client (client/src/text.ts), redite ici car le serveur
+// ne peut pas importer le code du client. Repli point de code par point
+// de code si Intl.Segmenter manquait.
+const graphemeSegmenter: Intl.Segmenter | null =
+  typeof Intl !== "undefined" && "Segmenter" in Intl
+    ? new Intl.Segmenter("fr", { granularity: "grapheme" })
+    : null;
+
+function truncateUtf16(text: string, max: number): string {
+  const clean = text.replace(
+    /([\uD800-\uDBFF][\uDC00-\uDFFF])|[\uD800-\uDFFF]/g,
+    (match, pair: string | undefined) => (pair !== undefined ? match : ""),
+  );
+  if (clean.length <= max) return clean;
+  if (max <= 0) return "";
+  let out = "";
+  if (graphemeSegmenter) {
+    for (const { segment } of graphemeSegmenter.segment(clean)) {
+      if (out.length + segment.length > max) break;
+      out += segment;
+    }
+    return out;
+  }
+  for (const ch of clean) {
+    if (out.length + ch.length > max) break;
+    out += ch;
+  }
+  return out.replace(/\u200D+$/, "");
+}
+
 function trunc(value: unknown, max: number): string | null {
-  return typeof value === "string" && value.length > 0 ? value.slice(0, max) : null;
+  return typeof value === "string" && value.length > 0 ? truncateUtf16(value, max) : null;
 }
 
 function boolOr(value: unknown, fallback: boolean): boolean {
@@ -367,7 +399,7 @@ function stringList(value: unknown, maxItems: number, maxLen: number): string[] 
   return value
     .filter((v): v is string => typeof v === "string" && v.length > 0)
     .slice(0, maxItems)
-    .map((v) => v.slice(0, maxLen));
+    .map((v) => truncateUtf16(v, maxLen));
 }
 
 function defaultStoredState(): GameState {
@@ -451,7 +483,15 @@ function parseStoredGameState(rawJson: string): GameState | null {
     return null;
   }
   const strict = gameStateSchema.safeParse(raw);
-  if (strict.success) return strict.data;
+  if (strict.success) {
+    // Révélation des rôles éliminés et élection du Maire sont
+    // obligatoires : une partie ancienne qui les avait décochés les
+    // retrouve actifs dès la lecture.
+    return {
+      ...strict.data,
+      options: { ...strict.data.options, revealRoleOnDeath: true, mayorEnabled: true },
+    };
+  }
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
   const d = defaultStoredState();
@@ -475,7 +515,7 @@ function parseStoredGameState(rawJson: string): GameState | null {
 
   const composition: Record<string, number> = {};
   for (const [key, value] of Object.entries(asRecord(r.composition))) {
-    composition[key.slice(0, 40)] = intClamp(value, 0, 47, 0);
+    composition[truncateUtf16(key, 40)] = intClamp(value, 0, 47, 0);
   }
 
   const optionsRaw = asRecord(r.options);
@@ -502,8 +542,9 @@ function parseStoredGameState(rawJson: string): GameState | null {
     players,
     composition,
     options: {
-      revealRoleOnDeath: boolOr(optionsRaw.revealRoleOnDeath, true),
-      mayorEnabled: boolOr(optionsRaw.mayorEnabled, true),
+      // Obligatoires (voir parseStoredGameState) : jamais décochés.
+      revealRoleOnDeath: true,
+      mayorEnabled: true,
       displayMode: (DISPLAY_MODES as readonly string[]).includes(optionsRaw.displayMode as string)
         ? (optionsRaw.displayMode as GameState["options"]["displayMode"])
         : "projection",
@@ -514,7 +555,7 @@ function parseStoredGameState(rawJson: string): GameState | null {
       .map((l) => {
         const rec = asRecord(l);
         return {
-          playerId: (rec.playerId as string).slice(0, 64),
+          playerId: truncateUtf16(rec.playerId as string, 64),
           x: Math.min(1, Math.max(0, typeof rec.x === "number" && Number.isFinite(rec.x) ? rec.x : 0.5)),
           y: Math.min(1, Math.max(0, typeof rec.y === "number" && Number.isFinite(rec.y) ? rec.y : 0.5)),
         };
@@ -585,7 +626,7 @@ function parseStoredGameState(rawJson: string): GameState | null {
     scene: (SCENES as readonly string[]).includes(r.scene as string)
       ? (r.scene as GameState["scene"])
       : "day",
-    sceneText: typeof r.sceneText === "string" ? r.sceneText.slice(0, 600) : d.sceneText,
+    sceneText: typeof r.sceneText === "string" ? truncateUtf16(r.sceneText, 600) : d.sceneText,
     announcement: announcementRaw
       ? {
           title: trunc(announcementRaw.title, 120) ?? "",
@@ -596,7 +637,7 @@ function parseStoredGameState(rawJson: string): GameState | null {
     manualImage: trunc(r.manualImage, 80),
     voteReveal: voteRevealRaw
       ? {
-          playerId: (voteRevealRaw.playerId as string).slice(0, 64),
+          playerId: truncateUtf16(voteRevealRaw.playerId as string, 64),
           name: trunc(voteRevealRaw.name, 40) ?? "Joueur",
           roleId: trunc(voteRevealRaw.roleId, 40),
           servanteSwap: boolOr(voteRevealRaw.servanteSwap, false),
@@ -701,12 +742,115 @@ export const Actions = {
   }),
 
   createGame: defineAction({
-    description: "Crée une nouvelle partie à partir de son état initial complet et renvoie son identifiant.",
-    request: z.object({ state: gameStateSchema }),
-    response: z.object({ id: z.number() }),
+    description:
+      "Crée une nouvelle partie à partir de son état initial complet et renvoie son identifiant ; si une partie encore strictement intacte (aucun joueur, aucun réglage touché) portant le nom du jour de sa création existe déjà — aujourd'hui ou un jour précédent — la plus récente est rouverte et, au besoin, renommée au nom du jour courant au lieu d'empiler un doublon vide ; une partie renommée ou déjà entamée n'est jamais réutilisée ni renommée, et aucune partie n'est supprimée.",
+    request: z.object({
+      state: gameStateSchema,
+      // Bornes du jour local de l'appareil (début inclus, lendemain
+      // exclu) et son fuseau, calculés côté client au moment du clic :
+      // le titre demandé doit être celui du jour courant dans ce
+      // fuseau, et le titre d'une candidate celui du jour de sa
+      // création dans le même fuseau — jamais une homonyme renommée à
+      // la main, ni une partie datée dans le futur.
+      reusePristineFrom: z.string().datetime().optional(),
+      reusePristineUntil: z.string().datetime().optional(),
+      reusePristineTimeZone: z.string().min(1).max(64).optional(),
+    }),
+    response: z.object({ id: z.number(), reused: z.boolean() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const initial: GameState = { ...args.state, revision: 0 };
+      const from = args.reusePristineFrom ? new Date(args.reusePristineFrom) : null;
+      const until = args.reusePristineUntil ? new Date(args.reusePristineUntil) : null;
+      // Réutilisation seulement si l'état demandé est exactement celui
+      // d'une partie neuve (titre du jour, rien d'autre) : c'est le
+      // bouton « Nouvelle partie » de l'accueil. Tout autre état crée
+      // toujours une partie distincte.
+      const pristine: GameState = { ...defaultStoredState(), title: initial.title };
+      // Comparaison insensible à la typographie : une partie vide créée
+      // avant les apostrophes courbes / espaces insécables reste
+      // « intacte » face à l'état neuf qui les porte.
+      const canonical = (state: GameState) =>
+        JSON.stringify({ ...state, revision: 0 }).replace(/\u2019/g, "'").replace(/\u00a0/g, " ");
+      // Le nom du jour d'une date, dans le fuseau de l'appareil :
+      // « Partie du 15 décembre ». Sans fuseau exploitable (ancien
+      // client), on retombe sur la forme du titre seule.
+      const dayTitle = (date: Date): string | null => {
+        if (!args.reusePristineTimeZone) return null;
+        try {
+          const label = new Intl.DateTimeFormat("fr-FR", {
+            day: "numeric",
+            month: "long",
+            timeZone: args.reusePristineTimeZone,
+          })
+            .format(date)
+            .replace(/[\u00a0\u202f]/g, " ");
+          return `Partie du ${label}`;
+        } catch {
+          return null;
+        }
+      };
+      const DAY_TITLE =
+        /^Partie du (?:[1-9]|[12]\d|3[01]) (?:janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre)$/;
+      const titleIsDayName = (title: string, date: Date) => {
+        const expected = dayTitle(date);
+        return expected !== null ? title === expected : DAY_TITLE.test(title);
+      };
+      if (
+        from &&
+        until &&
+        !Number.isNaN(from.getTime()) &&
+        !Number.isNaN(until.getTime()) &&
+        canonical(initial) === canonical(pristine) &&
+        titleIsDayName(initial.title, from)
+      ) {
+        const candidates = await db
+          .select()
+          .from(schema.games)
+          .where(and(eq(schema.games.status, "setup"), like(schema.games.title, "Partie du %")))
+          .orderBy(desc(schema.games.updatedAt), desc(schema.games.id));
+        for (const row of candidates) {
+          // Jamais une partie créée après le jour courant (horloge
+          // reculée, fuseau changé) : elle attendra son jour.
+          if (row.createdAt >= until) continue;
+          // Le titre doit être exactement le nom du jour de création :
+          // une partie renommée par le narrateur, même vide, est à lui
+          // et ne sera ni réutilisée ni renommée.
+          if (!titleIsDayName(row.title, row.createdAt)) continue;
+          const stored = parseStoredGameState(row.state);
+          if (!stored || stored.title !== row.title) continue;
+          // Intacte au sens strict : même état qu'à la création, titre
+          // et révision mis à part. Un joueur ajouté, un mode
+          // d'affichage changé, une composition touchée, un journal
+          // commencé — tout cela fait une partie entamée, jamais
+          // réutilisée. La plus récente des intactes gagne ; les
+          // autres restent en place, intactes elles aussi.
+          if (canonical({ ...stored, title: initial.title }) !== canonical(initial)) continue;
+          if (row.title === initial.title && row.createdAt >= from) {
+            // Créée aujourd'hui même, déjà au bon nom : on la rouvre
+            // telle quelle, sans même toucher sa date.
+            return { id: row.id, reused: true };
+          }
+          // Intacte d'un jour précédent : rien n'y a jamais été écrit,
+          // on la renomme au nom du jour courant plutôt que d'empiler
+          // un second vide et de laisser l'ancienne s'accumuler dans
+          // le registre. La révision avance pour qu'un écran resté
+          // ouvert sur l'ancien titre ne puisse pas l'écraser.
+          const renamed: GameState = { ...stored, title: initial.title, revision: stored.revision + 1 };
+          // Renommage conditionnel, comme saveGame : si un autre écran
+          // a touché cette partie entre la lecture et l'écriture, on
+          // ne l'écrase pas — on passe à la candidate suivante (ou à
+          // la création) au lieu d'annoncer une réutilisation fausse.
+          const updated = await db
+            .update(schema.games)
+            .set({ title: initial.title, state: JSON.stringify(renamed), updatedAt: new Date() })
+            .where(and(eq(schema.games.id, row.id), eq(schema.games.state, row.state)))
+            .returning({ id: schema.games.id });
+          if (updated.length === 0) continue;
+          ctx.invalidateQueries();
+          return { id: row.id, reused: true };
+        }
+      }
       const [inserted] = await db
         .insert(schema.games)
         .values({
@@ -717,7 +861,7 @@ export const Actions = {
         .returning();
       if (!inserted) throw new Error("createGame: l'insertion n'a renvoyé aucune ligne");
       ctx.invalidateQueries();
-      return { id: inserted.id };
+      return { id: inserted.id, reused: false };
     },
   }),
 
@@ -758,8 +902,23 @@ export const Actions = {
         // l'état le plus récent pour que l'écran se resynchronise.
         return { ok: false as const, conflict: true as const, game: stored };
       }
-      const next: GameState = { ...args.state, revision: storedRevision + 1 };
-      await db
+      const next: GameState = {
+        ...args.state,
+        // Révélation des rôles éliminés et élection du Maire sont
+        // obligatoires : un écran resté sur un ancien état ne peut
+        // pas les redécocher en enregistrant.
+        options: { ...args.state.options, revealRoleOnDeath: true, mayorEnabled: true },
+        revision: storedRevision + 1,
+      };
+      // Écriture atomique : la condition porte sur l'état exact lu
+      // ci-dessus, pas seulement sur l'identifiant. Deux écrans partis
+      // de la même révision ne peuvent plus s'écraser en annonçant
+      // tous deux un succès — le second ne touche aucune ligne (la
+      // révision, donc l'état enregistré, a changé entre sa lecture
+      // et son écriture) et reçoit un conflit avec l'état le plus
+      // récent. Même chose si la partie a été supprimée entre-temps :
+      // zéro ligne, jamais un ok:true sans écriture.
+      const updated = await db
         .update(schema.games)
         .set({
           title: next.title,
@@ -767,7 +926,16 @@ export const Actions = {
           status: statusOf(next),
           updatedAt: new Date(),
         })
-        .where(eq(schema.games.id, args.id));
+        .where(and(eq(schema.games.id, args.id), eq(schema.games.state, row.state)))
+        .returning({ id: schema.games.id });
+      if (updated.length === 0) {
+        const [latest] = await db.select().from(schema.games).where(eq(schema.games.id, args.id));
+        return {
+          ok: false as const,
+          conflict: true as const,
+          game: latest ? parseStoredGameState(latest.state) : null,
+        };
+      }
       ctx.invalidateQueries();
       return { ok: true as const, revision: next.revision };
     },

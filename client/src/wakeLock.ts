@@ -12,8 +12,7 @@
 // Échec silencieux partout : API absente (anciens navigateurs), refus
 // du système (batterie faible…), contexte non sécurisé — la partie
 // continue exactement comme avant, sans message. Cela ne touche ni au
-// verrouillage par code PIN de l'écran collectif, ni aux ambiances
-// sonores.
+// verrouillage par code PIN de l'écran collectif, ni aux sons de la table.
 
 import { useEffect } from "react";
 

@@ -34,7 +34,7 @@ export const GALLERY_DECORS: GalleryImage[] = [
   { id: "decor:wolves", kind: "decor", label: "La forêt des loups", alt: "La forêt sombre où rôdent les loups", src: wolvesForest },
   { id: "decor:seer", kind: "decor", label: "La boule de cristal", alt: "La boule de cristal de la Voyante", src: seerImg },
   { id: "decor:witch", kind: "decor", label: "La chaumière de la Sorcière", alt: "Les potions de la Sorcière dans sa chaumière", src: witchImg },
-  { id: "decor:dawn", kind: "decor", label: "L'aube", alt: "L'aube se lève sur les toits du village", src: dawnImg },
+  { id: "decor:dawn", kind: "decor", label: "L’aube", alt: "L’aube se lève sur les toits du village", src: dawnImg },
 ];
 
 const ALL_ROLE_IMAGES: GalleryImage[] = ROLES.flatMap((r) => {

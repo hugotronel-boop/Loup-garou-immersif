@@ -12,12 +12,13 @@
 // lus d'une traite ; le chapitre XI reprend les mêmes passages en référence,
 // rôle par rôle, avec recherche par nom.
 
-import { useLayoutEffect, useRef, useState } from "react";
-import { ArrowLeft, Eye, Heart, Moon, Music, Search } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ArrowLeft, ChevronDown, Eye, Heart, Moon, Music, Search } from "lucide-react";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { ROLES } from "./game";
 import { matchesSearch } from "./search";
 import { CampTag, OrnamentRule, RolePortrait } from "./icons";
+import { useRouletteEdges } from "./ui";
 
 type Block = { say: string } | { note: string };
 
@@ -111,7 +112,7 @@ const SECTIONS: ScriptSection[] = [
     id: "maire",
     numeral: "III",
     title: "L'élection du Maire",
-    intro: "Avant la première nuit, le village élit son Maire (si l'option est activée dans la partie) :",
+    intro: "Avant la première nuit, le village élit son Maire :",
     blocks: [
       say("Avant la première nuit, le village doit élire son Maire. Qui veut se présenter ? Défendez votre candidature, villageois : pourquoi devrait-on vous faire confiance ?"),
       say("Passons au vote, à main levée. Qui vote pour [prénom] ?"),
@@ -194,13 +195,13 @@ SECTIONS.push(
     intro: "Dans cet ordre : les victimes, puis le grognement de l'ours, puis le Spirite. L'application a déjà tout résolu, tu n'as qu'à raconter :",
     blocks: [
       say("Le soleil se lève sur Thiercelieux. Tout le monde se réveille… sauf…"),
-      say("Cette nuit, [prénom] a été retrouvé sans vie. [Prénom], révèle ta carte : c'était [rôle]."),
-      note("S'il y a plusieurs morts, nomme-les un par un, chacun révèle sa carte. Si vous jouez sans révéler les rôles à la mort, dis simplement : « [Prénom] a été retrouvé sans vie. » Les éliminés gardent ensuite le silence."),
+      say("Cette nuit, on a retrouvé [prénom] sans vie. [Prénom], révèle ta carte : c'était [rôle]."),
+      note("S'il y a plusieurs morts, nomme-les un par un, chacun révèle sa carte. Si vous jouez sans révéler les rôles à la mort, dis simplement : « On a retrouvé [prénom] sans vie. » Les éliminés gardent ensuite le silence."),
       say("Miracle… personne n'a disparu cette nuit. Le village respire — pour l'instant."),
       note("Cette phrase remplace l'annonce des victimes quand la nuit n'a tué personne."),
       say("Les loups ont attaqué cette nuit, mais l'Ancien a survécu à leur première morsure."),
       note("À dire quand l'Ancien survit à sa première attaque, sans jamais le nommer."),
-      say("[Prénom] a été retrouvé sans vie, emporté par la rouille du Chevalier. C'était [rôle]."),
+      say("On a retrouvé [prénom] sans vie, victime de la rouille du Chevalier. C'était [rôle]."),
       note("À dire le matin où le loup contaminé par l'épée rouillée est révélé."),
       say("Vous entendez ? L'ours du Montreur d'Ours grogne : un Loup-Garou se trouve parmi ses voisins !"),
       note("Fais le grognement toi-même, juste après l'annonce des victimes, si un loup vivant est voisin du Montreur d'Ours. Sinon, ne dis rien : le silence aussi est une information."),
@@ -466,7 +467,7 @@ Object.assign(ROLE_SCRIPTS, {
     blocks: [
       note("Le Simple Villageois n'a aucun appel : il dort toute la nuit, et son arme est la discussion et le vote du jour. Ne l'appelle jamais, sinon tu révélerais qui il est."),
       say("Villageois, c'est à vous de démasquer les loups : qui soupçonnez-vous ?"),
-      note("Cette phrase se dit pendant les débats, à tout le village. À sa mort, annonce simplement : « [Prénom] a été retrouvé sans vie. C'était un Simple Villageois. »"),
+      note("Cette phrase se dit pendant les débats, à tout le village. À sa mort, annonce simplement : « On a retrouvé [prénom] sans vie. C'était un Simple Villageois. »"),
     ],
   },
   villageois_villageois: {
@@ -511,7 +512,7 @@ Object.assign(ROLE_SCRIPTS, {
     when: "Ne se réveille pas la nuit",
     blocks: [
       note("Le Chevalier à l'épée rouillée n'a aucun appel. S'il est dévoré, le premier Loup-Garou à sa gauche est contaminé par la rouille : il mourra au début de la nuit suivante, et sa mort sera révélée le matin d'après. Ne dis rien le jour de la mort du Chevalier."),
-      say("[Prénom] a été retrouvé sans vie, emporté par la rouille du Chevalier. C'était [rôle]."),
+      say("On a retrouvé [prénom] sans vie, victime de la rouille du Chevalier. C'était [rôle]."),
       note("Cette phrase se dit le matin de la révélation, avec les autres victimes de la nuit (chapitre VI)."),
     ],
   },
@@ -641,23 +642,17 @@ function NightPassageView({ passage, number }: { passage: NightPassage; number: 
   );
 }
 
-const SOMMAIRE: { id: string; label: string }[] = [
-  { id: "ouverture", label: "Ouverture" },
-  { id: "distribution", label: "Cartes" },
-  { id: "maire", label: "Maire" },
-  { id: "premiere-nuit", label: "1re nuit" },
-  { id: "nuits-suivantes", label: "Nuits suivantes" },
-  { id: "aube", label: "Aube" },
-  { id: "debats", label: "Débats" },
-  { id: "vote", label: "Vote" },
-  { id: "annonces-speciales", label: "Annonces spéciales" },
-  { id: "victoires", label: "Victoires" },
-  { id: "roles", label: "Les rôles" },
-];
-
 export function NarratorScriptPage({ onBack, backLabel }: { onBack: () => void; backLabel: string }) {
   const [query, setQuery] = useState("");
+  // Le chapitre dont le texte est ouvert (un seul à la fois), ou aucun :
+  // les sous-titres vivent sur une même ligne, en roulette horizontale,
+  // et toucher un sous-titre amène son chapitre en face et ouvre son
+  // texte ; le retoucher le referme. Le texte défile dans la carte,
+  // jamais dans la page.
+  const [openId, setOpenId] = useState<string | null>(null);
   const topRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  const { ref: rouletteRef, edges: rouletteEdges } = useRouletteEdges<HTMLDivElement>(openId);
   // Open at the title, not at whatever scroll position the previous
   // screen (home or mid-game) was left in. The scrolling element is the
   // shell's root container, not the window, so scroll that (and the
@@ -672,6 +667,56 @@ export function NarratorScriptPage({ onBack, backLabel }: { onBack: () => void; 
     scrollTop();
     onBack();
   };
+  const centreCard = (card: HTMLElement | null | undefined, behaviour?: ScrollBehavior) => {
+    const el = rouletteRef.current;
+    if (!el || !card) return;
+    const left = Math.max(0, card.offsetLeft - (el.clientWidth - card.offsetWidth) / 2);
+    el.scrollTo({
+      left,
+      behavior:
+        behaviour ??
+        (window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"),
+    });
+  };
+  const toggleChapter = (id: string) => (e: { currentTarget: HTMLButtonElement }) => {
+    setOpenId((prev) => (prev === id ? null : id));
+    centreCard(e.currentTarget.closest<HTMLElement>(".narrator-card"));
+  };
+  // Au clavier, Tab sur un sous-titre amène son chapitre en face (sans
+  // l'ouvrir : Entrée ou Espace ouvre le texte, comme le toucher).
+  const focusChapter = (e: { currentTarget: HTMLButtonElement }) => {
+    centreCard(e.currentTarget.closest<HTMLElement>(".narrator-card"));
+  };
+  // Fermer le texte (Échap) rend le focus au sous-titre : sans cela le
+  // focus clavier retombe en haut de page, loin de la roulette.
+  const closeChapter = (id: string) => {
+    setOpenId(null);
+    rouletteRef.current
+      ?.querySelector<HTMLButtonElement>(`[aria-controls="script-text-${id}"]`)
+      ?.focus({ preventScroll: true });
+  };
+  const escapeChapter = (id: string) => (e: { key: string; preventDefault: () => void }) => {
+    if (e.key !== "Escape" || openId !== id) return;
+    e.preventDefault();
+    closeChapter(id);
+  };
+  // Rotation / redimensionnement : le chapitre ouvert reste le chapitre
+  // ouvert, recentré dans la nouvelle largeur (comme les Règles et les
+  // Personnages) — à scrollLeft inchangé, le snap sauterait sur un
+  // voisin.
+  useEffect(() => {
+    if (!openId) return;
+    const onResize = () => {
+      const card = rouletteRef.current
+        ?.querySelector<HTMLButtonElement>(`[aria-controls="script-text-${openId}"]`)
+        ?.closest<HTMLElement>(".narrator-card");
+      centreCard(card, "auto");
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openId]);
+
   const nightRoles = [...ROLES]
     .filter((r) => !r.hidden && r.nightOrder !== null)
     .sort((a, b) => (a.nightOrder ?? 0) - (b.nightOrder ?? 0));
@@ -697,15 +742,11 @@ export function NarratorScriptPage({ onBack, backLabel }: { onBack: () => void; 
   const shownNight = nightRoles.filter(matches);
   const shownDay = dayRoles.filter(matches);
 
-  const jumpTo = (id: string) => {
-    document.getElementById(`script-${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
-  };
-
   const roleCard = (r: (typeof ROLES)[number]) => {
     const script = ROLE_SCRIPTS[r.id];
     if (!script) return null;
     return (
-      <li key={r.id} className="panel texture-grain print-card p-4 sm:p-5">
+      <li key={r.id} className="print-card rounded-2xl border border-[var(--border)] bg-black/20 p-4">
         <div className="flex gap-4">
           <RolePortrait roleId={r.id} camp={r.camp} size="lg" />
           <div className="min-w-0 flex-1">
@@ -724,11 +765,55 @@ export function NarratorScriptPage({ onBack, backLabel }: { onBack: () => void; 
     );
   };
 
+  // L'en-tête d'une carte de chapitre : le sous-titre est le bouton qui
+  // ouvre (ou referme) le texte, comme les cases des Règles.
+  const chapterHeader = (id: string, numeral: string, title: string) => {
+    const open = openId === id;
+    return (
+      <h2 className="shrink-0">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-current={open ? "true" : undefined}
+          aria-controls={`script-text-${id}`}
+          onClick={toggleChapter(id)}
+          onFocus={focusChapter}
+          onKeyDown={escapeChapter(id)}
+          className="narrator-card-title flex min-h-20 w-full items-center gap-3 text-left"
+        >
+          <span className="min-w-0 flex-1">
+            <span className="font-sc block text-[12px] uppercase text-[var(--accent-hi)]">
+              Chapitre {numeral}
+            </span>
+            <span className="font-display mt-1 block text-[20px] leading-tight min-[360px]:text-[22px]">
+              {title}
+            </span>
+          </span>
+          <ChevronDown
+            size={22}
+            aria-hidden
+            className={`narrator-card-chevron shrink-0 text-[var(--accent-hi)] transition-transform duration-300 ${open ? "rotate-180" : ""}`}
+          />
+        </button>
+      </h2>
+    );
+  };
+
+  const chapterCardClass = (id: string) =>
+    `panel texture-grain print-chapter narrator-card flex w-[min(86vw,420px)] shrink-0 snap-center flex-col p-4 transition-opacity duration-300 min-[360px]:p-5 sm:p-6 ${
+      openId && openId !== id ? "opacity-55" : ""
+    }`;
+
+  const chapterContentClass = (id: string) =>
+    `narrator-card-content rules-card-content mt-2 max-h-[min(560px,max(200px,calc(100dvh-18rem)))] overflow-y-auto overscroll-contain pr-1 [@media(max-height:500px)]:max-h-[max(160px,calc(100dvh-13rem))] ${
+      openId === id ? "" : "hidden"
+    }`;
+
   return (
     <div ref={topRef} className="print-reference selectable-text min-h-screen bg-[var(--bg)] text-[var(--text)]">
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
       <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--bg)]/95 pt-safe backdrop-blur">
-        <div className="mx-auto flex max-w-3xl items-center gap-2 px-3 py-3">
+        <div className="mx-auto flex max-w-3xl items-center gap-2 px-safe-offset-3 py-3">
           <button type="button" onClick={handleBack} aria-label={`Retour : ${backLabel}`} className="btn-ghost flex shrink-0 items-center gap-2 rounded-lg px-3 py-2 text-sm">
             <ArrowLeft size={17} aria-hidden />
             {backLabel}
@@ -741,118 +826,171 @@ export function NarratorScriptPage({ onBack, backLabel }: { onBack: () => void; 
         <div aria-hidden className="h-[3px] border-t border-[#c9a24b]/25" />
       </header>
 
-      <main className="mx-auto max-w-3xl px-4 pb-16 pt-6">
-        <div className="text-center">
-          <p className="font-display text-[28px] leading-tight">Tout ce que le narrateur doit dire</p>
-          <p className="mx-auto mt-2 max-w-lg text-[15px] leading-relaxed text-[var(--dim)]">
-            Du début de la partie jusqu'à la fin, et pour chacun des rôles en jeu. Les chapitres de nuit se lisent
-            d'une traite : le passage de chaque personnage y est à sa place, dans l'ordre d'appel, de son appel à sa
-            fermeture. Les phrases entre guillemets se disent à voix haute, telles quelles — remplace [prénom] et
-            [rôle] par ceux de ta partie. Les indications en italique ne se disent pas : ce sont les gestes à faire
-            et les secrets à garder.
-          </p>
-          <OrnamentRule className="mx-auto mt-4 w-48" />
+      <main className="mx-auto max-w-3xl px-safe-offset-4 pb-6 pt-6">
+        <h1 className="font-display text-center text-[22px] leading-tight">
+          Tout ce que le narrateur doit dire
+        </h1>
+
+        <div className="relative -mx-4 mt-6">
+          <div
+            ref={rouletteRef}
+            role="group"
+            aria-label="Chapitres du texte du narrateur, à faire défiler horizontalement"
+            className="games-roulette narrator-roulette flex snap-x snap-mandatory items-start gap-3 overflow-x-auto pb-2"
+          >
+            {SECTIONS.map((section) => {
+              // Number the called passages in order; the Petite Fille aside
+              // (never called) keeps no number and does not break the count.
+              let passageNumber = 0;
+              const numbered = (section.passages ?? []).map((passage) => ({
+                passage,
+                number: passage.kind === "role" && passage.aside ? null : ++passageNumber,
+              }));
+              return (
+                <section
+                  key={section.id}
+                  id={`script-${section.id}`}
+                  data-open={openId === section.id ? "true" : undefined}
+                  className={chapterCardClass(section.id)}
+                >
+                  {chapterHeader(section.id, section.numeral, section.title)}
+                  <div
+                    id={`script-text-${section.id}`}
+                    role="region"
+                    aria-label={`Texte : ${section.title}`}
+                    tabIndex={openId === section.id ? 0 : -1}
+                    onKeyDown={escapeChapter(section.id)}
+                    className={chapterContentClass(section.id)}
+                  >
+                    {section.intro && (
+                      <p className="mt-1 text-[15px] leading-relaxed text-[var(--dim)]">{section.intro}</p>
+                    )}
+                    <BlockList blocks={section.blocks} />
+                    {numbered.map(({ passage, number }, i) => (
+                      <NightPassageView
+                        key={passage.kind === "special" ? passage.id : `${passage.roleId}-${i}`}
+                        passage={passage}
+                        number={number}
+                      />
+                    ))}
+                    {section.outro && (
+                      <>
+                        <OrnamentRule className="mx-auto mt-8 w-40" />
+                        <BlockList blocks={section.outro} />
+                      </>
+                    )}
+                  </div>
+                </section>
+              );
+            })}
+
+            <section
+              id="script-roles"
+              data-open={openId === "roles" ? "true" : undefined}
+              className={chapterCardClass("roles")}
+            >
+              {chapterHeader("roles", "XI", "Pour chaque rôle, le texte exact")}
+              <div
+                id="script-text-roles"
+                role="region"
+                aria-label="Texte : Pour chaque rôle, le texte exact"
+                tabIndex={openId === "roles" ? 0 : -1}
+                onKeyDown={escapeChapter("roles")}
+                className={chapterContentClass("roles")}
+              >
+                <p className="mt-1 text-[15px] leading-relaxed text-[var(--dim)]">
+                  Le chapitre de référence : les mêmes passages que dans les chapitres de nuit, réunis ici rôle par
+                  rôle pour retrouver un texte en un instant — d'abord ceux que tu appelles la nuit, dans l'ordre
+                  d'appel officiel, puis ceux qui ne se réveillent pas mais ont leur moment le jour, ou au moment de
+                  leur mort.
+                </p>
+
+                <div className="no-print sticky top-0 z-10 -mx-1 mt-4 bg-[#141126]/95 px-1 py-2 backdrop-blur">
+                  <label className="flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-1">
+                    <Search size={17} aria-hidden className="shrink-0 text-[var(--dim)]" />
+                    <span className="sr-only">Rechercher un rôle</span>
+                    <input
+                      ref={searchRef}
+                      type="search"
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape" && query) {
+                          // Effacer la recherche, sans refermer le
+                          // chapitre : sans stopPropagation, Échap
+                          // remonte à la région et la ferme aussi.
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setQuery("");
+                        }
+                      }}
+                      placeholder="Rechercher un rôle : Sorcière, Chasseur…"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      autoComplete="off"
+                      enterKeyHint="search"
+                      className="min-w-0 flex-1 bg-transparent py-2 text-base text-[var(--text)] placeholder:text-[var(--dim)] focus:outline-none"
+                    />
+                  </label>
+                </div>
+
+                {shownNight.length === 0 && shownDay.length === 0 && (
+                  <div className="no-print mt-8 text-center">
+                    <p className="text-[var(--dim)]">Aucun rôle ne correspond à cette recherche.</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuery("");
+                        searchRef.current?.focus();
+                      }}
+                      className="btn-ghost mt-3 rounded-full px-4 py-2 text-sm font-medium text-[var(--text)] transition active:scale-[0.97]"
+                    >
+                      Tout afficher
+                    </button>
+                  </div>
+                )}
+
+                {/* Sous recherche active, l'écran montre le filtre mais
+                    le papier reçoit tous les rôles : listes filtrées
+                    hors impression, liste complète réservée au papier. */}
+                <div className={query ? "no-print" : undefined}>
+                  {shownNight.length > 0 && (
+                    <>
+                      <h3 className="font-display mt-6 px-1 text-[21px]">Ceux que tu appelles la nuit, dans l'ordre</h3>
+                      <ul className="mt-3 space-y-3">{shownNight.map(roleCard)}</ul>
+                    </>
+                  )}
+
+                  {shownDay.length > 0 && (
+                    <>
+                      <h3 className="font-display mt-8 px-1 text-[21px]">Ceux qui ne se réveillent pas la nuit</h3>
+                      <ul className="mt-3 space-y-3">{shownDay.map(roleCard)}</ul>
+                    </>
+                  )}
+                </div>
+                {query && (
+                  <div className="hidden print:block" aria-hidden>
+                    <h3 className="font-display mt-6 px-1 text-[21px]">Ceux que tu appelles la nuit, dans l'ordre</h3>
+                    <ul className="mt-3 space-y-3">{nightRoles.map(roleCard)}</ul>
+                    <h3 className="font-display mt-8 px-1 text-[21px]">Ceux qui ne se réveillent pas la nuit</h3>
+                    <ul className="mt-3 space-y-3">{dayRoles.map(roleCard)}</ul>
+                  </div>
+                )}
+              </div>
+            </section>
+          </div>
+          <div
+            aria-hidden
+            className={`no-print pointer-events-none absolute inset-y-0 left-0 z-10 w-9 bg-gradient-to-r from-[var(--bg)] via-[var(--bg)]/55 to-transparent transition-opacity duration-300 ${rouletteEdges.left ? "opacity-100" : "opacity-0"}`}
+          />
+          <div
+            aria-hidden
+            className={`no-print pointer-events-none absolute inset-y-0 right-0 z-10 w-9 bg-gradient-to-l from-[var(--bg)] via-[var(--bg)]/55 to-transparent transition-opacity duration-300 ${rouletteEdges.right ? "opacity-100" : "opacity-0"}`}
+          />
         </div>
 
-        <nav aria-label="Sommaire du texte du narrateur" className="no-print mt-5 flex flex-wrap justify-center gap-2">
-          {SOMMAIRE.map((s) => (
-            <button
-              key={s.id}
-              type="button"
-              onClick={() => jumpTo(s.id)}
-              className="btn-ghost rounded-full px-3.5 py-1.5 text-[13px] font-medium transition active:scale-[0.97]"
-            >
-              {s.label}
-            </button>
-          ))}
-        </nav>
-
-        {SECTIONS.map((section) => {
-          // Number the called passages in order; the Petite Fille aside
-          // (never called) keeps no number and does not break the count.
-          let passageNumber = 0;
-          const numbered = (section.passages ?? []).map((passage) => ({
-            passage,
-            number: passage.kind === "role" && passage.aside ? null : ++passageNumber,
-          }));
-          return (
-            <section key={section.id} id={`script-${section.id}`} className="panel texture-grain print-chapter mt-6 scroll-mt-24 p-5 sm:p-6">
-              <p className="font-sc text-[12px] uppercase text-[var(--accent-hi)]">Chapitre {section.numeral}</p>
-              <h2 className="font-display mt-1 text-[23px] leading-tight">{section.title}</h2>
-              {section.intro && <p className="mt-2 text-[15px] leading-relaxed text-[var(--dim)]">{section.intro}</p>}
-              <BlockList blocks={section.blocks} />
-              {numbered.map(({ passage, number }, i) => (
-                <NightPassageView
-                  key={passage.kind === "special" ? passage.id : `${passage.roleId}-${i}`}
-                  passage={passage}
-                  number={number}
-                />
-              ))}
-              {section.outro && (
-                <>
-                  <OrnamentRule className="mx-auto mt-8 w-40" />
-                  <BlockList blocks={section.outro} />
-                </>
-              )}
-            </section>
-          );
-        })}
-
-        <section id="script-roles" className="print-chapter mt-10 scroll-mt-24">
-          <p className="font-sc text-center text-[12px] uppercase text-[var(--accent-hi)]">Chapitre XI</p>
-          <h2 className="font-display mt-1 text-center text-[26px] leading-tight">Pour chaque rôle, le texte exact</h2>
-          <p className="mx-auto mt-2 max-w-lg text-center text-[15px] leading-relaxed text-[var(--dim)]">
-            Le chapitre de référence : les mêmes passages que dans les chapitres de nuit, réunis ici rôle par rôle
-            pour retrouver un texte en un instant — d'abord ceux que tu appelles la nuit, dans l'ordre d'appel
-            officiel, puis ceux qui ne se réveillent pas mais ont leur moment le jour, ou au moment de leur mort.
-          </p>
-          <OrnamentRule className="mx-auto mt-4 w-48" />
-
-          <div className="no-print sticky top-[68px] z-10 -mx-1 mt-5 bg-[var(--bg)]/95 px-1 py-2 backdrop-blur">
-            <label className="flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-1">
-              <Search size={17} aria-hidden className="shrink-0 text-[var(--dim)]" />
-              <span className="sr-only">Rechercher un rôle</span>
-              <input
-                type="search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape" && query) {
-                    e.preventDefault();
-                    setQuery("");
-                  }
-                }}
-                placeholder="Rechercher un rôle : Sorcière, Chasseur…"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                autoComplete="off"
-                enterKeyHint="search"
-                className="min-w-0 flex-1 bg-transparent py-2 text-base text-[var(--text)] placeholder:text-[var(--dim)] focus:outline-none"
-              />
-            </label>
-          </div>
-
-          {shownNight.length === 0 && shownDay.length === 0 && (
-            <p className="mt-8 text-center text-[var(--dim)]">Aucun rôle ne correspond à cette recherche.</p>
-          )}
-
-          {shownNight.length > 0 && (
-            <>
-              <h3 className="font-display mt-6 px-1 text-[21px]">Ceux que tu appelles la nuit, dans l'ordre</h3>
-              <ul className="mt-3 space-y-3">{shownNight.map(roleCard)}</ul>
-            </>
-          )}
-
-          {shownDay.length > 0 && (
-            <>
-              <h3 className="font-display mt-8 px-1 text-[21px]">Ceux qui ne se réveillent pas la nuit</h3>
-              <ul className="mt-3 space-y-3">{shownDay.map(roleCard)}</ul>
-            </>
-          )}
-        </section>
-
-        <button type="button" onClick={handleBack} className="btn-primary font-sc mt-10 w-full rounded-xl px-5 py-3 text-[16px]">
+        <button type="button" onClick={handleBack} className="btn-primary font-sc mt-6 w-full rounded-xl px-5 py-3 text-[16px]">
           Retour : {backLabel}
         </button>
       </main>

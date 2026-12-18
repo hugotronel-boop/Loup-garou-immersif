@@ -1,0 +1,24 @@
+KayKit : Adventurers Character Pack (1.0)
+
+Created/distributed by Kay Lousberg (www.kaylousberg.com)
+Creation date: 13/03/2023 09:00
+
+------------------------------
+
+License: (Creative Commons Zero, CC0)
+http://creativecommons.org/publicdomain/zero/1.0/
+
+This content is free to use in personal, educational and commercial projects.
+
+Support me by using a brand resource provided in this pack or by crediting Kay Lousberg, www.kaylousberg.com (this is not mandatory)
+
+------------------------------
+
+Source: https://github.com/KayKit-Game-Assets/KayKit-Character-Pack-Adventures-1.0
+(also https://kaylousberg.itch.io/kaykit-adventurers)
+
+Files used here: barbarian.glb, knight.glb, mage.glb, rogue.glb,
+rogue_hooded.glb — derived from the pack's Characters/gltf/*.glb with
+weapons/shields removed and only the Unarmed_Idle and Walking_A
+animation clips kept. Downloaded and integrated 2026-12-18 with the
+project owner's explicit authorization.

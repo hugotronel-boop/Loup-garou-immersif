@@ -18,8 +18,8 @@
 // elle, n'est jamais restaurée : un rechargement ne doit pas laisser un
 // bouton « Confirmer » armé sous le doigt.
 
-import type { GameState } from "./game";
-import { voteInstanceKey } from "./game";
+import type { GameState, Player } from "./game";
+import { playerHasRolePower, voteInstanceKey } from "./game";
 
 export interface VoteDraft {
   votes: Record<string, number>;
@@ -29,6 +29,84 @@ export interface VoteDraft {
 }
 
 const EMPTY: VoteDraft = { votes: {}, mayorTargetId: null, doubleTargetId: null, boucSel: null };
+
+/** Ce joueur peut-il voter à ce vote-ci ? Vivant, pas désigné « ne vote
+ *  pas » par le Bouc Émissaire, et pas Idiot gracié (carte révélée : il a
+ *  perdu son droit de vote). Tout le reste du village vote, Maire et
+ *  désigné « vote double » compris : leur main se compte dans les + / −,
+ *  la couronne / le ×2 n'ajoute que la seconde voix. */
+export function canVote(game: GameState, player: Player): boolean {
+  if (!player.alive) return false;
+  if (game.noVoteIds.includes(player.id)) return false;
+  if (player.idiotRevealed && playerHasRolePower(game, player, "idiot")) return false;
+  return true;
+}
+
+export interface VoteCountCheck {
+  /** Mains levées comptées dans les + / − (vivants seulement). */
+  hands: number;
+  /** Joueurs qui peuvent voter à ce vote-ci. */
+  eligible: number;
+  /** Mains de trop par rapport aux votants possibles (0 si cohérent). */
+  overBy: number;
+  /** Voix de votants pas encore comptées (abstentions ou compte inachevé). */
+  missing: number;
+  /** La seconde voix du Maire peut s'ajouter (Maire vivant et votant). */
+  mayorCounts: boolean;
+  /** La seconde voix du désigné du Bouc peut s'ajouter. */
+  doubleCounts: boolean;
+  /** Prénom du joueur portant la couronne alors qu'aucune main n'est
+   *  comptée pour lui : la main du Maire devrait y figurer. */
+  mayorWithoutHand: string | null;
+  /** Idem pour le ×2 du désigné du Bouc Émissaire. */
+  doubleWithoutHand: string | null;
+  /** Couronne / ×2 posé alors que le votant ne peut pas voter (désigné
+   *  « ne vote pas », Idiot gracié) ou n'est plus là : la seconde voix
+   *  ne s'ajoute pas au total. */
+  mayorCannotVote: boolean;
+  doubleCannotVote: boolean;
+}
+
+/** Cohérence du comptage à main levée, partagée par le téléphone du
+ *  narrateur et la projection classique (la table reste au toucher
+ *  unique). Purement informative : rien ici ne bloque l'élimination —
+ *  les abstentions existent, et le narrateur reste juge du compte.
+ *  Le +2 du Corbeau n'est pas une main : il ne fausse ni le total des
+ *  mains ni l'alerte « sans main », même posé sur un joueur à 0 main.
+ *  Aucun secret ne transparaît : Maire, désigné du Bouc, « ne vote pas »
+ *  et Idiot révélé sont déjà publics au moment du vote. */
+export function voteCountCheck(
+  game: GameState,
+  votes: Record<string, number>,
+  mayorTargetId: string | null,
+  doubleTargetId: string | null,
+): VoteCountCheck {
+  const alive = game.players.filter((p) => p.alive);
+  const hands = alive.reduce((sum, p) => sum + Math.max(0, votes[p.id] ?? 0), 0);
+  const eligible = alive.filter((p) => canVote(game, p)).length;
+  const mayor = alive.find((p) => p.isMayor) ?? null;
+  const doubleVoter = game.doubleVoteId
+    ? (alive.find((p) => p.id === game.doubleVoteId) ?? null)
+    : null;
+  const mayorCounts = mayor !== null && canVote(game, mayor);
+  const doubleCounts = doubleVoter !== null && canVote(game, doubleVoter);
+  const targetName = (id: string | null) =>
+    id ? (alive.find((p) => p.id === id)?.name ?? null) : null;
+  const withoutHand = (targetId: string | null, counts: boolean) =>
+    counts && targetId && (votes[targetId] ?? 0) <= 0 ? targetName(targetId) : null;
+  return {
+    hands,
+    eligible,
+    overBy: Math.max(0, hands - eligible),
+    missing: Math.max(0, eligible - hands),
+    mayorCounts,
+    doubleCounts,
+    mayorWithoutHand: withoutHand(mayorTargetId, mayorCounts),
+    doubleWithoutHand: withoutHand(doubleTargetId, doubleCounts),
+    mayorCannotVote: mayorTargetId !== null && !mayorCounts,
+    doubleCannotVote: doubleTargetId !== null && !doubleCounts,
+  };
+}
 
 function storage(): Storage | null {
   try {

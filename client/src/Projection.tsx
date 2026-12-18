@@ -1,9 +1,13 @@
 // The collective screen: what the video projector shows — or, in
 // single-device mode, what this phone shows the players. It displays the
-// current scene, its caption, and the announcement the narrator chose to
-// publish. Roles stay secret here, except inside a dawn/vote announcement
-// when the game's reveal option is on — and, by the narrator's correction,
-// at the Seer's turn, where the probed role is shown large so she can read it.
+// current scene and the announcement the narrator chose to publish.
+// Phases keep their titles only — no explanatory text under them; live
+// game state the narrator must act on (the Witch's victim, the vote
+// count, a tie) stays. Roles stay secret here, except inside a dawn
+// announcement, on the eliminated player's own page after the vote
+// (held until « Suivant »), when the game's reveal option is on — and,
+// by the narrator's correction, at the Seer's turn, where the probed
+// role is shown large so she can read it.
 //
 // The screen is also pilotable, turn by turn, as the narrator asked: during
 // each night step (and the day's pick moments), buttons bearing the players'
@@ -27,8 +31,7 @@
 // Crow's +2, Judge's second vote, Servante's swap) — nothing is left to
 // the narrator's phone alone.
 // Every role also has its projected moment: each night plaque carries the
-// called role's painted portrait, the Petite Fille has her own framed
-// block inside the wolves' turn, the Comédien's borrowed card is flashed
+// called role's painted portrait, the Comédien's borrowed card is flashed
 // large with its portrait, the Bouc Émissaire gets a tie button and a
 // designation panel at the next vote (who may not vote), and the central
 // announcement plate shows a portrait for the moments that belong to one
@@ -47,11 +50,12 @@
 // double frame. Typography is set like a printed book plate (IM Fell).
 
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { Check, Crown, EyeOff, Minus, Plus, RotateCcw, Shield, Sunrise, X } from "lucide-react";
+import { Check, Crown, Minus, Plus, RotateCcw, Shield, Sunrise, X } from "lucide-react";
 import type { Camp, GameState, Player, Scene } from "./game";
-import { aliveRolePowerHolders, borrowedPassiveNote, comedienBorrowNote, comedienStepNote, fluteCandidates, fluteTurnDone, foxTrioCentre, gitaneCardsOf, isWolfRole, journal, neighbourTrioPartners, nightStepPlanOf, nightSteps, nightWithGmlVictim, nightWithWolfVictim, playerHasRolePower, voteInstanceKey, restartGameState, roleOf, ROLE_MAP, ROLES, winnerLabel, witchPoisonWastedReason, witchSaveWastedReason } from "./game";
+import { aliveRolePowerHolders, comedienBorrowNote, fluteCandidates, fluteTurnDone, foxTrioCentre, gitaneCardsOf, isWolfRole, journal, neighbourTrioPartners, nightStepPlanOf, nightSteps, nightWithGmlVictim, nightWithWolfVictim, playerHasRolePower, vanishedNightStep, voteInstanceKey, restartGameState, roleOf, ROLE_MAP, ROLES, winnerLabel, witchPoisonWastedReason, witchSaveWastedReason } from "./game";
 import {
 continueFlow,
+continueFlowEndsGame,
 dawnFromNight,
 goToStepState,
 hunterShotState,
@@ -59,20 +63,22 @@ mayorSuccessionState,
 voleurExchangeState,
 voteEliminationState,
 } from "./Play";
-import { OrnamentRule, RolePortrait } from "./icons";
+import { OrnamentRule, RoleMedallion, RolePortrait, SafeImage } from "./icons";
 import { armAdvanceGuard, claimAdvance } from "./tapGuard";
 import { galleryImage } from "./gallery";
 import {
-  clearHunterDraft,
-  clearVoteDraft,
-  loadHunterDraft,
-  loadServanteDraft,
-  loadVoteDraft,
-  saveHunterDraft,
-  saveServanteDraft,
-  saveVoteDraft,
+clearHunterDraft,
+clearVoteDraft,
+loadHunterDraft,
+loadServanteDraft,
+loadVoteDraft,
+saveHunterDraft,
+saveServanteDraft,
+saveVoteDraft,
+voteCountCheck,
 } from "./voteDraft";
 import { spaceTarget } from "./spaceTarget";
+import { pluralFr, truncateUtf16 } from "./text";
 import { preventPublicContextMenu, useFocusRescue, useIdleCursor, useLiveAnnouncement } from "./ui";
 import villageDay from "./assets/village-day.jpg";
 import villageNight from "./assets/village-night.jpg";
@@ -101,7 +107,7 @@ const SCENE_ALT: Record<Scene, string> = {
   wolves: "La forêt sombre où rôdent les loups",
   seer: "La boule de cristal de la Voyante",
   witch: "Les potions de la Sorcière dans sa chaumière",
-  dawn: "L'aube se lève sur les toits du village",
+  dawn: "L’aube se lève sur les toits du village",
   vote: "La place du village, le jour du vote",
   victory_village: "Le village libéré, au grand jour",
   victory_wolves: "La forêt des loups, victorieuse",
@@ -163,10 +169,9 @@ function SceneBackdrop({
         const top = i === layers.length - 1;
         return (
           <div key={`${layer.key}:${i}`} className={`${top ? "scene-layer " : ""}absolute inset-0`} aria-hidden={!top || undefined}>
-            <img draggable={false}
+            <SafeImage
               src={layer.src}
               alt={top ? layer.alt : ""}
-              decoding="async"
               fetchPriority={top ? "high" : "low"}
               className={
                 layer.blurred
@@ -199,7 +204,31 @@ export function Projection({
   // (TV comprise, sans défilement ni marge d'overscan franchie).
   const announcementDense = (announcement?.lines.length ?? 0) > 4;
   const announcementVeryDense = (announcement?.lines.length ?? 0) > 7;
+  // La révélation du tir du Chasseur reste affichée pendant que la
+  // plaque du tour suivant occupe déjà le bas de l'écran : la plaque
+  // d'annonce se resserre (portrait et textes un cran plus petits)
+  // pour que titre et lignes tiennent au-dessus d'elle, sans
+  // défilement — à largeur téléphone comme sur TV.
+  const announcementReveal = announcement?.title === "Le Chasseur a tiré !";
+  const announcementCompact = announcementDense || announcementReveal;
   const winner = game?.phase === "game_over" ? game.winner : null;
+  // Après le vote, une page à part entière annonce l'éliminé : elle
+  // tient tout l'écran — ni plaque du tour suivant, ni verdict, ni
+  // image épinglée — jusqu'au « Suivant » qui la masque et découvre
+  // la suite déjà enchaînée derrière (nuit, tir du Chasseur,
+  // succession, second vote ou verdict). Les anciennes parties où
+  // l'élimination n'avait laissé que l'annonce, sans voteReveal,
+  // montrent la même page composée depuis l'annonce.
+  const voteReveal = game?.voteReveal ?? null;
+  const legacyVoteAnnouncement =
+    !voteReveal && announcement?.title === "Le village a tranché" ? announcement : null;
+  const votePage = voteReveal !== null || legacyVoteAnnouncement !== null;
+  const votePageRoleId = voteReveal
+    ? voteReveal.servanteSwap
+      ? "servante"
+      : voteReveal.roleId
+    : (legacyVoteAnnouncement?.roleId ?? null);
+  const votePageRole = votePageRoleId ? (ROLE_MAP[votePageRoleId] ?? null) : null;
   // Image choisie à la main par le narrateur dans la galerie : elle remplace
   // le décor de la scène tant qu'il ne la retire pas. Les annonces, le
   // verdict final et les plaques de tour restent affichés par-dessus.
@@ -225,7 +254,7 @@ export function Projection({
     ? manual.kind === "role" || manual.id === "decor:night" || manual.id === "decor:wolves"
     : MIST_SCENES.includes(scene);
   const controls =
-    game && save && !winner && PILOT_PHASES.includes(game.phase) ? (
+    game && save && !winner && !votePage && PILOT_PHASES.includes(game.phase) ? (
       <TurnControls
         // Keyed by the vote/shot instance as well as the phase: an
         // elimination or Hunter shot done from another screen (phone,
@@ -234,7 +263,7 @@ export function Projection({
         // of leaking the counting / selected target. Activating the
         // second vote or resolving the Bouc designation mid-vote does
         // not change voteInstanceKey, so the counting is preserved.
-        key={`${game.phase}:${game.round}:${game.nightStepIndex}:${
+        key={`${gameId ?? ""}:${game.phase}:${game.round}:${game.nightStepIndex}:${
           game.phase === "day_vote"
             ? voteInstanceKey(game)
             : game.phase === "hunter_shot"
@@ -255,11 +284,11 @@ export function Projection({
   const publicStepLabel = !game
     ? "Le village de Thiercelieux vous attend…"
     : game.phase === "night"
-      ? `Nuit ${game.round} · ${nightSteps(game)[Math.min(game.nightStepIndex, Math.max(0, nightSteps(game).length - 1))]?.title ?? "Tout le monde dort"}`
+      ? `Nuit ${game.round} · ${vanishedNightStep(game)?.title ?? nightSteps(game)[Math.min(game.nightStepIndex, Math.max(0, nightSteps(game).length - 1))]?.title ?? "Tout le monde dort"}`
       : game.phase === "mayor_election"
         ? `Jour ${game.round} · Élection du Maire`
         : game.phase === "dawn"
-          ? `Jour ${game.round} · L'aube`
+          ? `Jour ${game.round} · L’aube`
           : game.phase === "hunter_shot"
             ? "Dernière volonté du Chasseur"
             : game.phase === "mayor_succession"
@@ -270,13 +299,21 @@ export function Projection({
                   ? `Jour ${game.round} · Le vote`
                   : (game.sceneText ?? "Le village de Thiercelieux vous attend…");
   useLiveAnnouncement(
-    announcement
-      ? `${announcement.title}. ${announcement.lines.join(" ")}`
-      : winner
-        ? `${winnerLabel(winner)}. ${game?.sceneText ?? ""}`
-        : manual
-          ? `Image épinglée par le narrateur : ${manual.label}. ${publicStepLabel}`
-          : publicStepLabel,
+    voteReveal
+      ? `${voteReveal.title}. ${voteReveal.name} ${
+          voteReveal.servanteSwap
+            ? "est condamné, la Servante Dévouée prend sa place"
+            : votePageRole
+              ? `était ${votePageRole.name}`
+              : "a été éliminé"
+        }. ${voteReveal.lines.join(" ")}`
+      : announcement
+        ? `${announcement.title}. ${announcement.lines.join(" ")}`
+        : winner
+          ? `${winnerLabel(winner)}. ${game?.sceneText ?? ""}`
+          : manual
+            ? `Image épinglée par le narrateur : ${manual.label}. ${publicStepLabel}`
+            : publicStepLabel,
   );
   // Reprise du focus quand la plaque change sous la télécommande ou le
   // clavier (le bouton du tour précédent vient de disparaître) : le
@@ -290,7 +327,7 @@ export function Projection({
   useIdleCursor(rootRef);
   const dockRef = useRef<HTMLDivElement | null>(null);
   useFocusRescue(
-    `${game?.phase ?? ""}:${game?.round ?? ""}:${game?.nightStepIndex ?? ""}:${announcement?.title ?? ""}:${winner ?? ""}:${
+    `${game?.phase ?? ""}:${game?.round ?? ""}:${game?.nightStepIndex ?? ""}:${announcement?.title ?? ""}:${winner ?? ""}:${voteReveal?.playerId ?? ""}:${
       game?.phase === "day_vote"
         ? voteInstanceKey(game)
         : game?.phase === "hunter_shot"
@@ -303,6 +340,14 @@ export function Projection({
 
   return (
     <div ref={rootRef} onContextMenu={preventPublicContextMenu} className="public-surface fixed inset-0 overflow-hidden bg-black text-[var(--text)]">
+      {/* Fond de repli du livre de contes : si le décor peint échoue à
+          charger, la projection reste une nuit plumée sous la lune,
+          jamais un noir troué ni un texte alternatif en pleine page. */}
+      <div
+        aria-hidden
+        className="absolute inset-0"
+        style={{ background: "radial-gradient(ellipse 80% 60% at 72% 18%, #3a2f63 0%, #1d1836 45%, #080716 100%)" }}
+      />
       {/* Keyed by scene so each change crossfades via the scene-in animation;
           the inner layer drifts very slowly (ken burns) while it lives.
           Une image de galerie choisie par le narrateur prend la place du
@@ -356,12 +401,85 @@ export function Projection({
 
       <div className="absolute inset-0 flex flex-col px-[7%] text-center tv:px-[10%]">
         {/* Announcements and the final verdict keep the centre of the painting. */}
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 py-4">
-          {announcement && (
-            <div key={announcement.title} className={`rise-in max-h-full min-h-0 w-full max-w-5xl overflow-y-auto rounded-sm bg-black/38 px-8 shadow-[0_0_80px_rgba(0,0,0,0.45)] backdrop-blur-[3px] tv:px-14 ${announcementVeryDense ? "py-5 tv:py-6" : announcementDense ? "py-7 tv:py-8" : manual?.kind === "role" ? "py-6 tv:py-8" : "py-9 tv:py-12"}`}>
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 pb-4 pt-[max(1rem,var(--twsa-safe-area-inset-top))]">
+          {/* Page de l'éliminé, après le vote : portrait, prénom en
+              très grand, rôle révélé (ou échange de la Servante, carte
+              du mort jamais montrée), suites en chaîne, puis
+              « Suivant » découvre la phase déjà enchaînée derrière. */}
+          {votePage && game && (
+            <div
+              key={`vote-page-${voteReveal?.playerId ?? "legacy"}-${voteReveal?.round ?? game.round}`}
+              role="status"
+              aria-label={
+                voteReveal
+                  ? `${voteReveal.title} : ${voteReveal.name} ${
+                      voteReveal.servanteSwap
+                        ? "est condamné, la Servante Dévouée prend sa place"
+                        : voteReveal.roleId && ROLE_MAP[voteReveal.roleId]
+                          ? `était ${ROLE_MAP[voteReveal.roleId]?.name}`
+                          : "a été éliminé"
+                    }. ${voteReveal.lines.join(" ")}`
+                  : `${legacyVoteAnnouncement?.title}. ${legacyVoteAnnouncement?.lines.join(" ")}`
+              }
+              className="rise-in max-h-full min-h-0 w-full max-w-5xl overflow-y-auto rounded-sm bg-black/52 px-5 py-8 shadow-[0_0_80px_rgba(0,0,0,0.45)] backdrop-blur-[3px] sm:px-8 tv:px-14 tv:py-8"
+            >
+              <OrnamentRule className="mx-auto w-64 max-w-full" />
+              {votePageRole && (
+                <div className="mt-6 flex justify-center tv:mt-4">
+                  <span className="flicker inline-flex">
+                    <RolePortrait roleId={votePageRole.id} camp={votePageRole.camp} size="xl" />
+                  </span>
+                </div>
+              )}
+              <p className="font-sc mt-6 text-[clamp(0.95rem,2.4vw,1.5rem)] uppercase tracking-[0.32em] text-[#e9d9a8] drop-shadow-[0_2px_12px_rgba(0,0,0,0.9)] tv:mt-4">
+                {voteReveal?.title ?? legacyVoteAnnouncement?.title}
+              </p>
+              {voteReveal ? (
+                <>
+                  <p className="font-display mt-2 text-[clamp(2.4rem,8vw,5.2rem)] leading-[1.05] text-[#f5edd6] [overflow-wrap:anywhere] drop-shadow-[0_3px_20px_rgba(0,0,0,0.9)]">
+                    {voteReveal.name}
+                  </p>
+                  <p className="font-sc mt-2 text-[clamp(1.15rem,3.2vw,2rem)] uppercase tracking-wide text-[#ffe9ad] drop-shadow-[0_2px_12px_rgba(0,0,0,0.9)]">
+                    {voteReveal.servanteSwap
+                      ? "la Servante Dévouée prend sa place"
+                      : voteReveal.roleId && ROLE_MAP[voteReveal.roleId]
+                        ? `était ${ROLE_MAP[voteReveal.roleId]?.name}`
+                        : "a été éliminé"}
+                  </p>
+                </>
+              ) : null}
+              {(voteReveal?.lines ?? legacyVoteAnnouncement?.lines ?? []).map((line, i) => (
+                <p
+                  key={i}
+                  className="font-display mt-4 text-[clamp(1.1rem,2.8vw,1.9rem)] italic leading-snug text-[#e9dfc6] [overflow-wrap:anywhere] drop-shadow-[0_2px_12px_rgba(0,0,0,0.9)]"
+                >
+                  {line}
+                </p>
+              ))}
+              {save && (
+                <button
+                  type="button"
+                  autoFocus
+                  onClick={() => {
+                    if (!claimAdvance()) return;
+                    save({ ...game, announcement: null, voteReveal: null });
+                  }}
+                  className="btn-primary font-sc mt-8 rounded-xl px-10 py-3.5 text-[clamp(1.05rem,2.6vw,1.5rem)] transition active:scale-[0.98] focus:outline-none focus:ring-4 focus:ring-[var(--accent)] tv:mt-6"
+                >
+                  Suivant
+                </button>
+              )}
+              <OrnamentRule className="mx-auto mt-7 w-64 max-w-full" />
+            </div>
+          )}
+          {announcement && !votePage && (
+            <div key={announcement.title} className={`rise-in max-h-full min-h-0 w-full max-w-5xl overflow-y-auto rounded-sm bg-black/52 px-5 shadow-[0_0_80px_rgba(0,0,0,0.45)] sm:px-8 backdrop-blur-[3px] tv:px-14 ${announcementReveal ? "py-5 tv:py-4" : announcementVeryDense ? "py-5 tv:py-6" : announcementCompact ? "py-7 tv:py-8" : manual?.kind === "role" ? "py-6 tv:py-8" : "py-9 tv:py-12"}`}>
               <OrnamentRule className="mx-auto w-64 max-w-full" />
               {announcement.roleId && ROLE_MAP[announcement.roleId] && (
-                <div className={`${announcementVeryDense ? "mt-3" : "mt-6"} flex justify-center`}>
+                // Annonce très dense (beaucoup de morts) sur TV 960×540 :
+                // le portrait cède la place au texte, qui doit tenir
+                // sans défilement à l'autre bout de la pièce.
+                <div className={`${announcementReveal ? "mt-3 tv:hidden" : announcementVeryDense ? "mt-3 tv:hidden" : "mt-6"} flex justify-center`}>
                   <span className="flicker inline-flex">
                     {/* One size down when a pinned portrait shares the
                         centre, so the two plates and the text always fit
@@ -369,42 +487,44 @@ export function Projection({
                     <RolePortrait
                       roleId={announcement.roleId}
                       camp={ROLE_MAP[announcement.roleId]?.camp ?? "village"}
-                      size={announcementVeryDense ? "md" : manual?.kind === "role" || announcementDense ? "lg" : "xl"}
+                      size={announcementReveal || announcementVeryDense ? "md" : manual?.kind === "role" || announcementCompact ? "lg" : "xl"}
                     />
                   </span>
                 </div>
               )}
-              <p className={`font-sc leading-[1.08] text-[#f5edd6] drop-shadow-[0_2px_18px_rgba(0,0,0,0.9)] ${announcementVeryDense ? "mt-3 text-[clamp(1.35rem,3.4vw,2.4rem)]" : announcementDense ? "mt-4 text-[clamp(1.6rem,4.4vw,3.4rem)]" : "mt-6 text-[clamp(1.9rem,5.6vw,4.4rem)]"}`}>
+              <p className={`font-sc leading-[1.08] text-[#f5edd6] drop-shadow-[0_2px_18px_rgba(0,0,0,0.9)] ${announcementReveal ? "mt-3 text-[clamp(1.35rem,4vw,2.6rem)] tv:mt-2 tv:text-[1.6rem]" : announcementVeryDense ? "mt-3 text-[clamp(1.35rem,3.4vw,2.4rem)]" : announcementCompact ? "mt-4 text-[clamp(1.6rem,4.4vw,3.4rem)]" : "mt-6 text-[clamp(1.9rem,5.6vw,4.4rem)]"}`}>
                 {announcement.title}
               </p>
               {announcement.lines.map((line, i) => (
                 <p
                   key={i}
-                  className={`font-display italic text-[#e9dfc6] drop-shadow-[0_2px_12px_rgba(0,0,0,0.9)] ${announcementVeryDense ? "mt-2 text-[clamp(0.95rem,1.9vw,1.3rem)] leading-tight" : announcementDense ? "mt-3 text-[clamp(1.05rem,2.5vw,1.8rem)] leading-snug" : "mt-5 text-[clamp(1.2rem,3.2vw,2.5rem)] leading-snug"}`}
+                  className={`font-display italic text-[#e9dfc6] [overflow-wrap:anywhere] drop-shadow-[0_2px_12px_rgba(0,0,0,0.9)] ${announcementReveal ? "mt-2 text-[clamp(1rem,2.2vw,1.5rem)] leading-snug tv:mt-1 tv:text-[1.05rem]" : announcementVeryDense ? "mt-2 text-[clamp(0.95rem,1.9vw,1.3rem)] leading-tight" : announcementCompact ? "mt-3 text-[clamp(1.05rem,2.5vw,1.8rem)] leading-snug" : "mt-5 text-[clamp(1.2rem,3.2vw,2.5rem)] leading-snug"}`}
                 >
                   {line}
                 </p>
               ))}
-              <OrnamentRule className={`mx-auto w-64 max-w-full ${announcementVeryDense ? "mt-3" : "mt-7"}`} />
+              {!announcementReveal && <OrnamentRule className={`mx-auto w-64 max-w-full ${announcementCompact ? "mt-4" : "mt-7"}`} />}
             </div>
           )}
           {/* A pinned portrait stays on screen even when an announcement
               or the final verdict takes the centre — it only steps down to
               a smaller plate above them instead of vanishing and leaving
               nothing but its own blurred echo. */}
-          {manual?.kind === "role" && (
+          {manual?.kind === "role" && !votePage && (
             <div className="rise-in flex shrink-0 flex-col items-center">
               <span className="flicker inline-flex">
                 <span
                   className={`relative inline-block overflow-hidden rounded-2xl border-2 shadow-[0_24px_60px_-18px_rgba(0,0,0,0.9),inset_0_0_0_2px_rgba(227,193,105,0.35)] ${
                     manual.camp === "loups" ? "border-[#7c3a30]" : manual.camp === "solo" ? "border-[#584a7d]" : "border-[#6d5c2e]"
-                  }`}
+                  } bg-[#141126]`}
                 >
-                  <img draggable={false}
+                  <span aria-hidden className="absolute inset-0 flex items-center justify-center">
+                    <RoleMedallion roleId={manual.roleId ?? null} camp={manual.camp ?? "village"} size="lg" />
+                  </span>
+                  <SafeImage
                     src={manual.src}
                     alt={manual.alt}
-                    decoding="async"
-                    className={`block object-cover ${
+                          className={`relative block object-cover ${
                       announcement || winner
                         ? "h-24 w-24 sm:h-28 sm:w-28 tv:h-[132px] tv:w-[132px]"
                         : "h-52 w-52 sm:h-64 sm:w-64 tv:h-[300px] tv:w-[300px]"
@@ -419,13 +539,13 @@ export function Projection({
               the plate or the dock, whatever the screen height. It stays
               OUTSIDE the plate's rise-in/flicker layers: text rendered
               inside those animated layers comes out smeared. */}
-          {manual?.kind === "role" && (
+          {manual?.kind === "role" && !votePage && (
             <p className="font-sc pointer-events-none relative max-w-full shrink-0 rounded-full border border-[#e3c169]/70 bg-black/85 px-4 py-1.5 text-center text-[clamp(0.7rem,1.6vw,1rem)] uppercase tracking-[0.22em] text-[#ffe9ad]">
               Image épinglée par le narrateur · {manual.label}
             </p>
           )}
-          {!announcement && winner && (
-            <div className="rise-in max-h-full min-h-0 w-full max-w-5xl overflow-y-auto rounded-sm bg-black/38 px-8 py-9 backdrop-blur-[3px] tv:px-14 tv:py-12">
+          {!announcement && !votePage && winner && (
+            <div className="rise-in max-h-full min-h-0 w-full max-w-5xl overflow-y-auto rounded-sm bg-black/52 px-8 py-9 backdrop-blur-[3px] tv:px-14 tv:py-12">
               <OrnamentRule className="mx-auto w-64 max-w-full" />
               <p className="font-sc mt-6 text-[clamp(2.1rem,6.6vw,5.4rem)] leading-[1.05] text-[#f5edd6] drop-shadow-[0_2px_18px_rgba(0,0,0,0.9)]">
                 {winnerLabel(winner)}
@@ -446,11 +566,11 @@ export function Projection({
             of the dock (a pinned portrait carries its own, under its
             plate in the centre), so a pin is announced whatever else the
             screen is showing: turn plaques, announcements, verdict. */}
-        <div ref={dockRef} className="flex flex-col items-center gap-3 pb-16 tv:pb-[28px]">
+        <div ref={dockRef} className="flex flex-col items-center gap-3 pb-safe-offset-16 tv:pb-[28px]">
           {/* A pinned décor has no plate in the centre, so its marker
               lives here, at the head of the dock; a pinned portrait
               carries its own marker under its plate (see the centre). */}
-          {manual?.kind === "decor" && (
+          {manual?.kind === "decor" && !votePage && (
             <p className="font-sc pointer-events-none relative max-w-full rounded-full border border-[#e3c169]/70 bg-black/85 px-4 py-1.5 text-center text-[clamp(0.7rem,1.6vw,1rem)] uppercase tracking-[0.22em] text-[#ffe9ad] backdrop-blur-[2px]">
               Image épinglée par le narrateur · {manual.label}
             </p>
@@ -458,7 +578,7 @@ export function Projection({
           {/* Fin de partie : recommencer avec les mêmes joueurs et la
               même composition, retour direct à la distribution des
               cartes sur le téléphone du narrateur. */}
-          {game && save && game.phase === "game_over" && (
+          {game && save && !votePage && game.phase === "game_over" && (
             <button
               type="button"
               autoFocus={spaceTarget === "tv"}
@@ -475,13 +595,13 @@ export function Projection({
               className="btn-primary font-display flex min-h-11 items-center justify-center gap-2.5 rounded-full px-7 py-3 text-[clamp(1.05rem,2.6vw,1.5rem)] font-semibold leading-tight transition active:scale-[0.97] focus:outline-none focus:ring-4 focus:ring-[var(--accent)] tv:px-10 tv:py-4"
             >
               <RotateCcw size={20} aria-hidden />
-              {confirmRestart ? "Confirmer : recommencer ?" : "Recommencer la partie"}
+              {confirmRestart ? "Confirmer : recommencer ?" : "Recommencer la partie"}
             </button>
           )}
           {controls ??
-            (!announcement && !winner ? (
+            (!announcement && !winner && !votePage ? (
               <div className="max-w-4xl">
-                <div className="rounded-sm bg-black/34 px-7 py-5 backdrop-blur-[2.5px] tv:px-10 tv:py-7">
+                <div className="rounded-sm bg-black/48 px-7 py-5 backdrop-blur-[2.5px] tv:px-10 tv:py-7">
                   <p className="font-sc text-[clamp(0.85rem,1.9vw,1.4rem)] uppercase tracking-[0.38em] text-[#e9d9a8] drop-shadow-[0_2px_10px_rgba(0,0,0,0.9)]">
                     {manual
                       ? "Thiercelieux"
@@ -491,14 +611,18 @@ export function Projection({
                           ? "Le jour se lève"
                           : "La nuit tombe sur Thiercelieux"}
                   </p>
-                  <p className="font-display mt-2.5 text-[clamp(1.3rem,3.4vw,2.7rem)] italic leading-snug text-[#f5edd6] drop-shadow-[0_2px_14px_rgba(0,0,0,0.95)]">
-                    {manual ? manual.label : (game?.sceneText ?? "Le village de Thiercelieux vous attend…")}
-                  </p>
+                  {/* Titre seul, sans texte de phase ; une image
+                      épinglée garde son nom, c'est son titre. */}
+                  {manual && (
+                    <p className="font-display mt-2.5 text-[clamp(1.3rem,3.4vw,2.7rem)] italic leading-snug text-[#f5edd6] [overflow-wrap:anywhere] drop-shadow-[0_2px_14px_rgba(0,0,0,0.95)]">
+                      {manual.label}
+                    </p>
+                  )}
                   {game && game.phase !== "setup_players" && game.phase !== "setup_roles" && game.phase !== "assign" && (
                     <p className="moon-pulse font-sc mt-4 text-[clamp(0.8rem,1.7vw,1.2rem)] uppercase tracking-[0.28em] text-[#ccd6f2]">
                       {game.phase === "night" ? `Nuit ${game.round}` : `Jour ${game.round}`}
                       <span aria-hidden className="mx-2.5 inline-block h-[5px] w-[5px] rotate-45 bg-[#c9a24b] align-middle" />
-                      {game.players.filter((p) => p.alive).length} âmes en vie
+                      {game.players.filter((p) => p.alive).length} {pluralFr(game.players.filter((p) => p.alive).length, "âme", "âmes")} en vie
                     </p>
                   )}
                 </div>
@@ -525,6 +649,10 @@ const ControlsVariantContext = createContext<ControlsVariant>("plaque");
  *  the bottom of the screen; it scrolls internally rather than ever
  *  covering the painting above it. */
 function ControlPlaque({ children }: { children: ReactNode }) {
+  // Alpha des plaques : sur les peintures claires (jour, aube), un voile
+  // trop léger laisse le kicker doré sous le seuil lisible, surtout sur
+  // vidéoprojecteur délavé — 52 % garde la peinture visible derrière
+  // tout en tenant le texte au-dessus de 4,5:1 sur les zones claires.
   const variant = useContext(ControlsVariantContext);
   if (variant === "table") {
     return (
@@ -534,13 +662,15 @@ function ControlPlaque({ children }: { children: ReactNode }) {
     );
   }
   return (
-    <div className="rise-in max-h-[60vh] w-full max-w-5xl overflow-y-auto rounded-sm bg-black/42 px-6 py-5 max-[480px]:px-3.5 shadow-[0_0_80px_rgba(0,0,0,0.5)] backdrop-blur-[3px] tv:max-h-[90vh] tv:px-8 tv:py-2.5">
+    <div className="rise-in max-h-[60vh] w-full max-w-5xl overflow-y-auto rounded-sm bg-black/52 px-6 py-5 max-[480px]:px-3.5 shadow-[0_0_80px_rgba(0,0,0,0.5)] backdrop-blur-[3px] tv:max-h-[90vh] tv:px-8 tv:py-2.5">
       {children}
     </div>
   );
 }
 
-function PlaqueHead({ kicker, call, portraitRoleId, compactTv }: { kicker: string; call?: string; portraitRoleId?: string | null; compactTv?: boolean }) {
+/** Titre de phase seul — portrait du rôle appelé et titre, sans texte
+ *  dessous. Le titre prend un cran de plus, il porte la plaque. */
+function PlaqueHead({ kicker, portraitRoleId }: { kicker: string; portraitRoleId?: string | null }) {
   const variant = useContext(ControlsVariantContext);
   const portraitDef = portraitRoleId ? ROLE_MAP[portraitRoleId] : null;
   return (
@@ -552,14 +682,9 @@ function PlaqueHead({ kicker, call, portraitRoleId, compactTv }: { kicker: strin
           </span>
         </div>
       )}
-      <p className="font-sc text-[clamp(0.85rem,2vw,1.3rem)] uppercase tracking-[0.32em] text-[#e9d9a8] [overflow-wrap:anywhere] drop-shadow-[0_2px_10px_rgba(0,0,0,0.9)] tv:text-[0.95rem]">
+      <p className="font-sc text-[clamp(1.05rem,2.8vw,1.9rem)] uppercase tracking-[0.3em] text-[#e9d9a8] [overflow-wrap:anywhere] drop-shadow-[0_2px_10px_rgba(0,0,0,0.9)] tv:text-[1.15rem]">
         {kicker}
       </p>
-      {call && (
-        <p className={`font-display italic leading-snug text-[#f5edd6] drop-shadow-[0_2px_12px_rgba(0,0,0,0.95)] tv:mt-1 tv:text-[1.35rem] ${compactTv ? "tv:hidden" : ""} ${variant === "table" ? "mt-1 text-[clamp(1rem,2.2vw,1.45rem)]" : "mt-2 text-[clamp(1.15rem,2.9vw,2.1rem)]"}`}>
-          {call}
-        </p>
-      )}
     </>
   );
 }
@@ -569,25 +694,35 @@ function NameButton({
   player,
   selected,
   onClick,
+  dense = 0,
 }: {
   player: Player;
   selected?: boolean;
   onClick: () => void;
+  /** 1 = beaucoup de vivants, 2 = très grande partie (34+) : la plaque
+   *  TV se resserre pour tenir sans défilement à 960×540. */
+  dense?: 0 | 1 | 2;
 }) {
   const variant = useContext(ControlsVariantContext);
+  const tvSize =
+    dense === 2
+      ? "tv:min-h-0 tv:px-2.5 tv:py-[3px] tv:text-[0.82rem]"
+      : dense === 1
+        ? "tv:min-h-0 tv:px-3 tv:py-1 tv:text-[0.92rem]"
+        : "tv:min-h-0 tv:px-4 tv:py-1.5 tv:text-[1.05rem]";
   return (
     <button
       type="button"
       aria-pressed={selected}
       onClick={onClick}
-      className={`font-display max-w-full rounded-full border leading-tight [overflow-wrap:anywhere] backdrop-blur-[2px] transition active:scale-95 focus:outline-none focus:ring-4 focus:ring-[var(--accent)] tv:min-h-0 tv:px-4 tv:py-1.5 tv:text-[1.05rem] ${variant === "table" ? "px-4 py-2 text-[clamp(0.95rem,2vw,1.25rem)]" : "px-5 py-3 text-[clamp(1.05rem,2.5vw,1.65rem)]"} ${
+      className={`font-display max-w-full rounded-full border leading-tight [overflow-wrap:anywhere] backdrop-blur-[2px] transition active:scale-95 focus:outline-none focus:ring-4 focus:ring-[var(--accent)] ${tvSize} ${variant === "table" ? "px-4 py-2 text-[clamp(0.95rem,2vw,1.25rem)]" : "px-5 py-3 text-[clamp(1.05rem,2.5vw,1.65rem)]"} ${
         selected
           ? "border-[var(--accent)] bg-[#c9a24b]/90 font-semibold text-[#221806] shadow-[0_10px_26px_-8px_rgba(201,162,75,0.8)]"
           : "border-[#e9d9a8]/35 bg-black/50 text-[#f5edd6] hover:bg-black/65"
       }`}
     >
       {player.name}
-      {player.isMayor && <Crown size={17} aria-label="Maire" className="ml-2 inline text-[var(--accent-hi)]" />}
+      {player.isMayor && <Crown size={17} aria-label="Maire" className={`ml-2 inline ${selected ? "text-[#221806]" : "text-[var(--accent-hi)]"}`} />}
     </button>
   );
 }
@@ -602,10 +737,11 @@ function NameGrid({
   onTap: (p: Player) => void;
 }) {
   const variant = useContext(ControlsVariantContext);
+  const dense: 0 | 1 | 2 = players.length >= 34 ? 2 : players.length >= 21 ? 1 : 0;
   return (
-    <div className={`flex flex-wrap items-center justify-center tv:mt-2 tv:gap-2 ${variant === "table" ? "mt-3 gap-2" : "mt-5 gap-2.5"}`}>
+    <div className={`flex flex-wrap items-center justify-center ${dense === 2 ? "tv:mt-1.5 tv:gap-1" : dense === 1 ? "tv:mt-2 tv:gap-1.5" : "tv:mt-2 tv:gap-2"} ${variant === "table" ? "mt-3 gap-2" : "mt-5 gap-2.5"}`}>
       {players.map((p) => (
-        <NameButton key={p.id} player={p} selected={selectedIds.includes(p.id)} onClick={() => onTap(p)} />
+        <NameButton key={p.id} player={p} selected={selectedIds.includes(p.id)} onClick={() => onTap(p)} dense={dense} />
       ))}
     </div>
   );
@@ -693,8 +829,6 @@ function GhostAction({ children, onClick, pressed, disabled, guarded, compactTv 
     </button>
   );
 }
-
-const PICK_HINT = "Touchez le nom désigné par le personnage éveillé : il s'affichera en grand, puis un second toucher le masquera et passera au tour suivant.";
 
 /** The turn-by-turn controls, shared by the classic projection and the
  *  top-down table village (variant "table": lower plaque, discreet
@@ -836,6 +970,16 @@ function TurnControlsInner({
   // would then silently skip the following turn (e.g. the Voyante right
   // after the Voleur's exchange).
   const advancedState = (base: GameState): GameState => {
+    // Tour déjà joué et disparu de la liste (choix enregistré depuis
+    // le téléphone ou la table) : avancer amène le rôle suivant, à
+    // l'index même — pas celui d'après.
+    const alreadyVanished = vanishedNightStep(game);
+    if (alreadyVanished && base.nightStepKey === game.nightStepKey) {
+      const steps = nightSteps(base);
+      return alreadyVanished.successorIndex < steps.length
+        ? goToStepState(base, alreadyVanished.successorIndex)
+        : dawnFromNight(base);
+    }
     const beforeSteps = nightSteps(game);
     const curIdx = Math.min(game.nightStepIndex, Math.max(0, beforeSteps.length - 1));
     const curKey = beforeSteps[curIdx]?.key;
@@ -910,7 +1054,7 @@ function TurnControlsInner({
     // qui le masque.
     if (variant === "table") {
       return (
-        <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-3 pb-safe tv:bottom-8">
+        <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-safe-offset-3 pb-safe tv:bottom-8">
           <button
             type="button"
             autoFocus
@@ -930,10 +1074,6 @@ function TurnControlsInner({
             </span>
             <span className="font-display text-[clamp(1.15rem,2.8vw,1.8rem)] leading-none text-[#f5edd6]">
               {flash.big}
-            </span>
-            <span className="inline-flex items-center gap-1.5 text-[clamp(0.8rem,1.7vw,1rem)] text-[#ccd6f2]">
-              <EyeOff size={15} aria-hidden />
-              Toucher pour masquer
             </span>
           </button>
         </div>
@@ -972,10 +1112,6 @@ function TurnControlsInner({
             <p className="font-display mt-3 text-[clamp(2.2rem,7vw,4.6rem)] leading-[1.05] text-[#f5edd6] drop-shadow-[0_3px_20px_rgba(0,0,0,0.9)]">
               {flash.big}
             </p>
-            <p className="mt-6 inline-flex items-center gap-2 text-[clamp(0.9rem,2vw,1.15rem)] text-[#ccd6f2]">
-              <EyeOff size={17} aria-hidden />
-              Touchez pour masquer et passer au tour suivant
-            </p>
             <OrnamentRule className="mx-auto mt-5 w-56 max-w-full" />
           </button>
         </ControlPlaque>
@@ -1000,7 +1136,7 @@ function TurnControlsInner({
         // village s'en charge) : ici, seulement la barre qui masque.
         if (variant === "table") {
           return (
-            <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-3 pb-safe tv:bottom-8">
+            <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-safe-offset-3 pb-safe tv:bottom-8">
               <button
                 type="button"
                 autoFocus
@@ -1013,10 +1149,6 @@ function TurnControlsInner({
                 </span>
                 <span className="font-display text-[clamp(1.15rem,2.8vw,1.8rem)] leading-none text-[#f5edd6]">
                   {big}
-                </span>
-                <span className="inline-flex items-center gap-1.5 text-[clamp(0.8rem,1.7vw,1rem)] text-[#ccd6f2]">
-                  <EyeOff size={15} aria-hidden />
-                  Toucher pour masquer
                 </span>
               </button>
             </div>
@@ -1044,10 +1176,6 @@ function TurnControlsInner({
                 <p className="font-display mt-3 text-[clamp(2.2rem,7vw,4.6rem)] leading-[1.05] text-[#f5edd6] drop-shadow-[0_3px_20px_rgba(0,0,0,0.9)]">
                   {big}
                 </p>
-                <p className="mt-6 inline-flex items-center gap-2 text-[clamp(0.9rem,2vw,1.15rem)] text-[#ccd6f2]">
-                  <EyeOff size={17} aria-hidden />
-                  Touchez pour masquer et passer au tour suivant
-                </p>
                 <OrnamentRule className="mx-auto mt-5 w-56 max-w-full" />
               </button>
             </ControlPlaque>
@@ -1066,7 +1194,7 @@ function TurnControlsInner({
     if (!step) {
       return (
         <ControlPlaque>
-          <PlaqueHead kicker={`Nuit ${game.round}`} call="Tout le monde dort — aucun personnage ne se réveille cette nuit." />
+          <PlaqueHead kicker={`Nuit ${game.round} · Tout le monde dort`} />
           <div className="mt-6">
             <ActionButton guarded onClick={() => save(dawnFromNight(game))}>
               <span className="inline-flex items-center gap-2">Lever du jour <Sunrise size={19} aria-hidden /></span>
@@ -1076,21 +1204,31 @@ function TurnControlsInner({
       );
     }
 
-    const borrowedNote =
-      step.roleId && game.comedienBorrowedRoleId === step.roleId && step.key !== "comedien"
-        ? comedienStepNote(game, step.roleId)
-        : null;
-    const head = (
-      <>
-        <PlaqueHead kicker={`Nuit ${game.round} · ${step.title}`} call={step.call} portraitRoleId={step.roleId} />
-        {borrowedNote && (
-          <p className="mx-auto mt-4 max-w-2xl rounded-xl border border-[#e3c169]/40 bg-black/35 px-4 py-2.5 text-[clamp(0.9rem,2vw,1.15rem)] leading-relaxed text-[#eec27a]">
-            {borrowedNote}
-          </p>
-        )}
-      </>
-    );
-    const hint = variant === "table" ? null : <p className="mt-4 text-[clamp(0.85rem,1.9vw,1.05rem)] leading-relaxed text-[#b9c2dc]">{PICK_HINT}</p>;
+    // Tour joué puis disparu de la liste (Voleur après l'échange,
+    // Comédien sans carte, Chien-Loup devenu loup), choix enregistré
+    // depuis un autre écran : la plaque reste sur ce tour terminé —
+    // pas sur les boutons du rôle suivant — jusqu'à l'avancement, qui
+    // amène ce rôle suivant sans le sauter. Sur la table, le village
+    // raconte déjà ce temps (« personne dehors ») avec son « Suivant ».
+    const vanished = variant === "table" ? null : vanishedNightStep(game);
+    if (vanished) {
+      return (
+        <ControlPlaque>
+          <PlaqueHead kicker={`Nuit ${game.round} · ${vanished.title}`} />
+          <div className="mt-6">
+            {vanished.successorIndex < steps.length ? (
+              <ActionButton onClick={() => advanceNight(game)}>Passer au tour suivant</ActionButton>
+            ) : (
+              <ActionButton guarded onClick={() => save(dawnFromNight(game))}>
+                <span className="inline-flex items-center gap-2">Lever du jour <Sunrise size={19} aria-hidden /></span>
+              </ActionButton>
+            )}
+          </div>
+        </ControlPlaque>
+      );
+    }
+
+    const head = <PlaqueHead kicker={`Nuit ${game.round} · ${step.title}`} portraitRoleId={step.roleId} />;
     const toggleMulti = (p: Player) =>
       setMultiSel((prev) => (prev.includes(p.id) ? prev.filter((x) => x !== p.id) : prev.length >= 2 ? prev : [...prev, p.id]));
 
@@ -1111,10 +1249,8 @@ function TurnControlsInner({
           return (
             <ControlPlaque>
               {head}
-              <p className="mt-4 text-[clamp(0.95rem,2.2vw,1.2rem)] leading-relaxed text-[#e9dfc6]">
-                Quelles sont les deux cartes non distribuées, posées au centre ? Touchez-les dans l'ordre où il les
-                regarde — {cards.length} / 2 saisies. Le village garde les yeux fermés : elles ne sont nommées que
-                pendant son tour.
+              <p className="font-sc mt-4 text-[clamp(0.9rem,2.2vw,1.2rem)] uppercase tracking-[0.24em] text-[#e9d9a8]">
+                Cartes du centre · {cards.length} / 2
               </p>
               <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
                 {ROLES.filter((r) => !r.hidden).map((r) => (
@@ -1134,17 +1270,17 @@ function TurnControlsInner({
         return (
           <ControlPlaque>
             {head}
-            <p className="mt-4 text-[clamp(0.95rem,2.2vw,1.2rem)] leading-relaxed text-[#e9dfc6]">
-              Au centre : <strong className="text-[#f5edd6]">{cards.map((c) => cardLabel(c)).join(" · ")}</strong>.
-              Touchez la carte qu'il prend — son rôle change aussitôt, en secret — ou « Il garde sa carte ».
+            <p className="font-sc mt-4 text-[clamp(0.9rem,2.2vw,1.2rem)] uppercase tracking-[0.24em] text-[#e9d9a8] tv:mt-2">
+              Au centre : {cards.map((c) => cardLabel(c)).join(" · ")}
             </p>
             {bothWolves && (
-              <p className="mt-3 text-[clamp(0.9rem,2vw,1.1rem)] text-[#eec27a]">
-                Les deux cartes sont des Loups-Garous : l'échange est obligatoire.
+              <p className="mt-3 text-[clamp(0.9rem,2vw,1.1rem)] text-[#eec27a] tv:mt-1.5 tv:text-[0.95rem]">
+                Échange obligatoire
               </p>
             )}
-            <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-3 tv:mt-3">
               <GhostAction
+                compactTv
                 disabled={bothWolves}
                 onClick={() => pickAndFlash(voleurExchangeState(game, null, actorRoleId), "Le Voleur a fait son choix", "Son destin est scellé")}
               >
@@ -1152,19 +1288,16 @@ function TurnControlsInner({
               </GhostAction>
               {cards.map((cardId, i) => (
                 <GhostAction
+                  compactTv
                   key={`${cardId}-take-${i}`}
                   onClick={() =>
                     pickAndFlash(voleurExchangeState(game, cardId, actorRoleId), "Le Voleur a fait son choix", "Son destin est scellé")
                   }
                 >
-                  Il prend : {cardLabel(cardId)}
+                  Il prend : {cardLabel(cardId)}
                 </GhostAction>
               ))}
             </div>
-            <p className="mt-4 text-[clamp(0.85rem,1.9vw,1.05rem)] text-[#b9c2dc]">
-              L'écran ne dit jamais quelle carte il a prise : le choix s'affiche scellé, puis le toucher suivant le
-              masque et passe au tour suivant.
-            </p>
           </ControlPlaque>
         );
       }
@@ -1202,26 +1335,14 @@ function TurnControlsInner({
                     });
                   }}
                 >
-                  Jouer : {cardLabel(cardId)}
+                  Jouer : {cardLabel(cardId)}
                 </GhostAction>
               ))}
               <GhostAction onClick={() => advanceNight(game)}>Il ne joue aucune carte</GhostAction>
             </div>
-            {comedienAlreadyPlayed ? (
-              <p className="mt-4 text-[clamp(0.9rem,2vw,1.15rem)] leading-relaxed text-[#eec27a]">
-                Le Comédien a déjà joué une carte cette nuit
-                {game.comedienBorrowedRoleId
-                  ? ` : ${cardLabel(game.comedienBorrowedRoleId)}. ${comedienBorrowNote(game, game.comedienBorrowedRoleId)}`
-                  : ""}{" "}
-                Les autres cartes du centre seront de nouveau jouables la nuit suivante.
-              </p>
-            ) : (
-              <p className="mt-4 text-[clamp(0.85rem,1.9vw,1.05rem)] leading-relaxed text-[#b9c2dc]">
-                Touchez la carte désignée par le Comédien : elle est retirée du centre, son portrait s'affiche en
-                grand le temps de son tour, et il emprunte son pouvoir jusqu'à la nuit suivante. Il sera rappelé à
-                l'appel du rôle emprunté même si le vrai rôle est absent ou mort ; si le vrai rôle est en vie, ils
-                partageront un seul pouvoir — une seule carte sondée pour la Voyante, des potions communes pour la
-                Sorcière.
+            {comedienAlreadyPlayed && game.comedienBorrowedRoleId && (
+              <p className="font-sc mt-4 text-[clamp(0.9rem,2.2vw,1.2rem)] uppercase tracking-[0.24em] text-[#eec27a]">
+                Carte jouée : {cardLabel(game.comedienBorrowedRoleId)}
               </p>
             )}
           </ControlPlaque>
@@ -1236,7 +1357,6 @@ function TurnControlsInner({
               selectedIds={[]}
               onTap={(p) => pickAndFlash({ ...game, crowTargetId: p.id }, "Le Corbeau désigne", p.name)}
             />
-            {hint}
           </ControlPlaque>
         );
       case "pyromane":
@@ -1247,7 +1367,7 @@ function TurnControlsInner({
               <input
                 aria-label="Bâtiment incendié par le Pyromane et son occupant"
                 value={pyroNote}
-                onChange={(e) => setPyroNote(e.target.value)}
+                onChange={(e) => setPyroNote(truncateUtf16(e.target.value, 200))}
                 placeholder="Bâtiment incendié et son occupant… (optionnel)"
                 maxLength={200}
                 autoCapitalize="sentences"
@@ -1266,7 +1386,7 @@ function TurnControlsInner({
                     journal: journal(
                       game,
                       note
-                        ? `Le Pyromane incendie : ${note}`
+                        ? `Le Pyromane incendie : ${note}`
                         : "Le Pyromane incendie un bâtiment cette nuit (bâtiment et occupant notés par le narrateur).",
                     ),
                   };
@@ -1277,10 +1397,6 @@ function TurnControlsInner({
               </GhostAction>
               <GhostAction onClick={() => advanceNight(game)}>Il ne brûle rien ce soir</GhostAction>
             </div>
-            <p className="mt-4 text-[clamp(0.85rem,1.9vw,1.05rem)] text-[#b9c2dc]">
-              Une seule fois dans la partie. L'occupant du bâtiment devient Vagabond ; si le bâtiment abritait la
-              victime des loups, le premier Loup-Garou à sa droite est carbonisé et il n'y a pas de victime.
-            </p>
           </ControlPlaque>
         );
       case "salvateur": {
@@ -1293,13 +1409,6 @@ function TurnControlsInner({
               selectedIds={[]}
               onTap={(p) => pickAndFlash({ ...game, night: { ...game.night, guardTargetId: p.id } }, "Le Salvateur protège", p.name)}
             />
-            {prev && (
-              <p className="mt-4 text-[clamp(0.85rem,1.9vw,1.05rem)] text-[#b9c2dc]">
-                Jamais le même joueur deux nuits de suite : {nameOf(prev)} était protégé la nuit dernière, son nom
-                n'apparaît pas.
-              </p>
-            )}
-            {hint}
           </ControlPlaque>
         );
       }
@@ -1320,14 +1429,9 @@ function TurnControlsInner({
                 );
               }}
             />
-            <p className="mt-4 text-[clamp(0.85rem,1.9vw,1.05rem)] leading-relaxed text-[#b9c2dc]">
-              Touchez le nom que la Voyante désigne : son rôle s'affichera en grand sur cet écran — médaillon et
-              « nom est rôle » — pour qu'elle puisse le lire. Un second toucher le masquera et passera au tour suivant.
-            </p>
           </ControlPlaque>
         );
       case "loups": {
-        const petiteFille = aliveRolePowerHolders(game, "petite_fille").length > 0;
         // Les loups ne dévorent jamais un des leurs : seuls les
         // villageois apparaissent. En revenant en arrière, si la meute
         // change sa victime pour celle du Grand Méchant Loup, sa
@@ -1346,22 +1450,6 @@ function TurnControlsInner({
                 )
               }
             />
-            <p className="mt-4 text-[clamp(0.85rem,1.9vw,1.05rem)] text-[#b9c2dc]">
-              Les loups ne peuvent pas désigner un loup : seuls les villageois apparaissent.
-            </p>
-            {petiteFille && (
-              <div className="mx-auto mt-5 flex max-w-2xl items-center gap-4 rounded-xl border border-[#e9d9a8]/25 bg-black/35 px-4 py-3 text-left">
-                <span className="flicker inline-flex shrink-0">
-                  <RolePortrait roleId="petite_fille" camp="village" size="md" />
-                </span>
-                <p className="text-[clamp(0.9rem,2vw,1.1rem)] leading-relaxed text-[#e9dfc6]">
-                  <strong className="font-display text-[#f5edd6]">La Petite Fille</strong> peut entrouvrir les yeux
-                  pendant ce tour pour espionner les loups — si elle est surprise, elle est dévorée à la place de la
-                  victime désignée.
-                </p>
-              </div>
-            )}
-            {hint}
           </ControlPlaque>
         );
       }
@@ -1378,15 +1466,10 @@ function TurnControlsInner({
                 selectedIds={[]}
                 onTap={(p) => pickAndFlash({ ...game, night: { ...game.night, whiteWolfVictimId: p.id } }, "Le Loup-Garou Blanc a désigné", p.name)}
               />
-            ) : (
-              <p className="mt-4 text-[clamp(0.95rem,2.2vw,1.2rem)] leading-relaxed text-[#b9c2dc]">
-                Aucun autre loup en vie à éliminer.
-              </p>
-            )}
+            ) : null}
             <div className="mt-5">
-              <GhostAction onClick={() => advanceNight(game)}>Il n'élimine personne</GhostAction>
+              <GhostAction onClick={() => advanceNight(game)}>Il n’élimine personne</GhostAction>
             </div>
-            {hint}
           </ControlPlaque>
         );
       }
@@ -1397,11 +1480,11 @@ function TurnControlsInner({
           <ControlPlaque>
             {head}
             <p className="font-display mt-4 text-[clamp(1.1rem,2.7vw,1.8rem)] leading-snug text-[#e9dfc6]">
-              Victime des loups : <strong className="text-[#f5edd6]">{victim ? victim.name : "— aucune —"}</strong>
+              Victime des loups : <strong className="text-[#f5edd6]">{victim ? victim.name : "— aucune —"}</strong>
             </p>
             {blocked && (
               <p className="mt-3 text-[clamp(0.9rem,2vw,1.1rem)] text-[#eec27a]">
-                Infection impossible : l'Ancien ne peut pas être infecté lors de sa première morsure.
+                Infection impossible
               </p>
             )}
             <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
@@ -1409,7 +1492,7 @@ function TurnControlsInner({
                 pressed={game.night.infect}
                 onClick={() => victim && !blocked && save({ ...game, night: { ...game.night, infect: !game.night.infect } })}
               >
-                {game.night.infect ? "Noté : la victime sera infectée" : "Infecter la victime au lieu de la dévorer"}
+                {game.night.infect ? "Noté : la victime sera infectée" : "Infecter la victime au lieu de la dévorer"}
               </GhostAction>
               <ActionButton onClick={() => advanceNight(game)}>Valider — passer au tour suivant</ActionButton>
             </div>
@@ -1419,9 +1502,6 @@ function TurnControlsInner({
       case "gml": {
         // Seconde victime, jamais un loup, jamais la victime déjà
         // choisie par la meute : ni les uns ni l'autre n'apparaissent.
-        const packVictim = game.night.wolfVictimId
-          ? game.players.find((p) => p.id === game.night.wolfVictimId)
-          : null;
         return (
           <ControlPlaque>
             {head}
@@ -1430,11 +1510,6 @@ function TurnControlsInner({
               selectedIds={[]}
               onTap={(p) => pickAndFlash({ ...game, night: nightWithGmlVictim(game.night, p.id) }, "Le Grand Méchant Loup a désigné", p.name)}
             />
-            <p className="mt-4 text-[clamp(0.85rem,1.9vw,1.05rem)] text-[#b9c2dc]">
-              Ni un loup, ni la victime de la meute{packVictim ? ` (${packVictim.name})` : ""} : seuls les
-              autres villageois apparaissent.
-            </p>
-            {hint}
           </ControlPlaque>
         );
       }
@@ -1444,9 +1519,6 @@ function TurnControlsInner({
           return (
             <ControlPlaque>
               {head}
-              <p className="font-display mt-4 text-[clamp(1.2rem,3vw,2rem)] italic text-[#e9dfc6]">
-                Les amoureux sont liés pour la partie.
-              </p>
               <div className="mt-6">
                 <ActionButton onClick={() => advanceNight(game)}>Passer au tour suivant</ActionButton>
               </div>
@@ -1458,7 +1530,6 @@ function TurnControlsInner({
           <ControlPlaque>
             {head}
             <NameGrid players={alive} selectedIds={multiSel} onTap={toggleMulti} />
-            <p className="mt-4 text-[clamp(0.85rem,1.9vw,1.05rem)] text-[#b9c2dc]">Touchez les deux amoureux désignés par Cupidon.</p>
             <div className="mt-5">
               <ActionButton
                 disabled={!a || !b}
@@ -1518,9 +1589,6 @@ function TurnControlsInner({
               <GhostAction onClick={() => choose(true)}>Pouce levé — il devient Loup-Garou</GhostAction>
               <GhostAction onClick={() => choose(false)}>{actorRoleId === "comedien" ? "Pouce baissé — il reste Comédien" : "Pouce baissé — il reste villageois"}</GhostAction>
             </div>
-            <p className="mt-4 text-[clamp(0.85rem,1.9vw,1.05rem)] text-[#b9c2dc]">
-              Touchez le geste du joueur : l'écran ne dira jamais lequel des deux il a montré.
-            </p>
           </ControlPlaque>
         );
       }
@@ -1533,9 +1601,6 @@ function TurnControlsInner({
           return (
             <ControlPlaque>
               {head}
-              <p className="font-display mt-4 text-[clamp(1.2rem,3vw,2rem)] italic text-[#e9dfc6]">
-                Le Renard a flairé ses trois voisins pour cette nuit.
-              </p>
               <div className="mt-6">
                 <ActionButton onClick={() => advanceNight(game)}>Passer au tour suivant</ActionButton>
               </div>
@@ -1560,10 +1625,8 @@ function TurnControlsInner({
           <ControlPlaque>
             {head}
             <NameGrid players={alive} selectedIds={multiSel} onTap={toggleRenard} />
-            <p className="mt-4 text-[clamp(0.85rem,1.9vw,1.05rem)] leading-relaxed text-[#b9c2dc]">
-              Touchez les trois voisins — voisins les uns des autres autour de la table — que le Renard désigne du doigt
-              {trioNames.length > 0 ? ` — flairés : ${trioNames.join(", ")} (${trioNames.length} / 3)` : ""}. Faites-lui
-              ensuite votre signe, puis touchez le verdict : l'écran ne dira jamais s'il y avait un loup.
+            <p className="font-sc mt-4 text-[clamp(0.9rem,2.2vw,1.2rem)] uppercase tracking-[0.24em] text-[#e9d9a8]">
+              Flairés : {trioNames.length} / 3
             </p>
             <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
               <GhostAction
@@ -1573,7 +1636,7 @@ function TurnControlsInner({
                   const next: GameState = {
                     ...game,
                     night: { ...game.night, foxTargetId: foxTrioCentre(game, multiSel) },
-                    journal: journal(game, `Le Renard flaire ${trioNames.join(", ")} : un loup rôde parmi eux, il garde son pouvoir.`),
+                    journal: journal(game, `Le Renard flaire ${trioNames.join(", ")} : un loup rôde parmi eux, il garde son pouvoir.`),
                   };
                   save(advancedState(next));
                 }}
@@ -1587,7 +1650,7 @@ function TurnControlsInner({
                   const next: GameState = {
                     ...game,
                     night: { ...game.night, foxTargetId: foxTrioCentre(game, multiSel), foxLostPower: true },
-                    journal: journal(game, `Le Renard flaire ${trioNames.join(", ")} : aucun loup — il perd son pouvoir.`),
+                    journal: journal(game, `Le Renard flaire ${trioNames.join(", ")} : aucun loup — il perd son pouvoir.`),
                   };
                   save(advancedState(next));
                 }}
@@ -1618,7 +1681,7 @@ function TurnControlsInner({
           <ControlPlaque>
             {head}
             <p className="font-display mt-4 text-[clamp(1.1rem,2.7vw,1.8rem)] leading-snug text-[#e9dfc6] tv:mt-2">
-              Victime des loups :{" "}
+              Victime des loups :{" "}
               <strong className="text-[#f5edd6]">{victim ? victim.name : "— aucune —"}</strong>
               {gmlVictim && gmlVictim.id !== victim?.id ? ` et ${gmlVictim.name} (Grand Méchant Loup)` : ""}
               {guarded && (
@@ -1653,9 +1716,9 @@ function TurnControlsInner({
                       }
                     >
                       {selected ? (
-                        <span className="inline-flex items-center gap-2"><Check size={17} aria-hidden /> Potion de vie : elle sauve {p.name}</span>
+                        <span className="inline-flex items-center gap-2"><Check size={17} aria-hidden /> Potion de vie : elle sauve {p.name}</span>
                       ) : (
-                        `Potion de vie : sauver ${p.name}`
+                        `Potion de vie : sauver ${p.name}`
                       )}
                     </GhostAction>
                   );
@@ -1668,14 +1731,14 @@ function TurnControlsInner({
                 if (reason) {
                   return (
                     <p key={p.id} className="mt-3 text-[clamp(0.85rem,1.9vw,1.05rem)] leading-relaxed text-[#b9c2dc]">
-                      {p.name} survivrait sans la potion : {reason}.
+                      {p.name} : {reason}
                     </p>
                   );
                 }
                 if (night.witchPoisonId === p.id) {
                   return (
                     <p key={p.id} className="mt-3 text-[clamp(0.85rem,1.9vw,1.05rem)] leading-relaxed text-[#b9c2dc]">
-                      {p.name} est déjà visée par la potion de mort : retire le poison pour pouvoir la sauver.
+                      {p.name} : déjà visée par la potion de mort
                     </p>
                   );
                 }
@@ -1683,18 +1746,18 @@ function TurnControlsInner({
               })}
             {!game.witchLifeUsed && saveOptions.length > 0 && !anySaveUseful && (
               <p className="mt-3 text-[clamp(0.95rem,2.1vw,1.2rem)] font-medium text-[#c4dd96]">
-                Aucune potion de vie nécessaire : les victimes survivent déjà cette nuit.
+                Aucune potion de vie nécessaire
               </p>
             )}
             {saveOptions.length > 1 && anySaveUseful && (
               <p className="mt-3 text-[clamp(0.85rem,1.9vw,1.05rem)] text-[#b9c2dc]">
-                Deux victimes cette nuit : la potion de vie n'en sauve qu'une.
+                Deux victimes : une seule peut être sauvée
               </p>
             )}
             {!game.witchDeathUsed && (
               <>
                 <p className="font-sc mt-6 text-[clamp(0.85rem,2vw,1.15rem)] uppercase tracking-[0.24em] text-[#e9d9a8] tv:mt-3">
-                  Potion de mort — touchez une cible, si elle le souhaite
+                  Potion de mort
                 </p>
                 {(() => {
                   // Même garde-fou que sur le téléphone du narrateur : un
@@ -1716,9 +1779,7 @@ function TurnControlsInner({
                         if (!reason) return null;
                         return (
                           <p key={p.id} className="mt-3 text-[clamp(0.85rem,1.9vw,1.05rem)] leading-relaxed text-[#b9c2dc]">
-                            {reason === "sauvée par la potion de vie"
-                              ? `${p.name} vient d'être sauvée par la potion de vie : l'empoisonner gaspillerait les deux potions.`
-                              : `${p.name} mourra déjà cette nuit sans le poison : ${reason}. Inutile de l'empoisonner.`}
+                            {p.name} : {reason}
                           </p>
                         );
                       })}
@@ -1746,18 +1807,13 @@ function TurnControlsInner({
                   {
                     ...game,
                     enfantModeleId: p.id,
-                    journal: journal(game, `L'Enfant Sauvage a choisi son modèle : ${p.name}.`),
+                    journal: journal(game, `L’Enfant Sauvage a choisi son modèle : ${p.name}.`),
                   },
-                  "L'Enfant Sauvage a choisi son modèle",
+                  "L’Enfant Sauvage a choisi son modèle",
                   p.name,
                 )
               }
             />
-            <p className="mt-4 text-[clamp(0.85rem,1.9vw,1.05rem)] leading-relaxed text-[#b9c2dc]">
-              Le modèle est enregistré : s'il meurt, l'Enfant Sauvage deviendra automatiquement un Loup-Garou, en
-              secret — l'application le basculera toute seule.
-            </p>
-            {hint}
           </ControlPlaque>
         );
       }
@@ -1769,11 +1825,6 @@ function TurnControlsInner({
         return (
           <ControlPlaque>
             {head}
-            <p className="mt-4 text-[clamp(0.95rem,2.2vw,1.2rem)] leading-relaxed text-[#e9dfc6]">
-              La Gitane choisit l'une de ses cartes numérotées encore disponibles, puis elle se rendort — le
-              reste se passe en vrai. La carte choisie est retirée pour les nuits suivantes. Une seule carte par
-              nuit, même si le Comédien a emprunté la Gitane et se réveille avec elle.
-            </p>
             <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
               {cards.map((n) => (
                 <GhostAction
@@ -1792,10 +1843,8 @@ function TurnControlsInner({
                 </GhostAction>
               ))}
             </div>
-            <p className="mt-4 text-[clamp(0.85rem,1.9vw,1.05rem)] text-[#b9c2dc]">
-              {gitaneAlreadyPlayed
-                ? "La carte de cette nuit est déjà choisie. Elle peut encore désigner un Spirite ci-dessous."
-                : `Cartes encore disponibles : ${cards.join(", ")}. Elle peut aussi désigner un Spirite ci-dessous.`}
+            <p className="font-sc mt-6 text-[clamp(0.9rem,2.2vw,1.2rem)] uppercase tracking-[0.24em] text-[#e9d9a8]">
+              Spirite
             </p>
             <NameGrid
               players={alive}
@@ -1805,7 +1854,6 @@ function TurnControlsInner({
             <div className="mt-5">
               <GhostAction onClick={() => advanceNight(game)}>Elle se rendort</GhostAction>
             </div>
-            {hint}
           </ControlPlaque>
         );
       }
@@ -1818,11 +1866,6 @@ function TurnControlsInner({
           return (
             <ControlPlaque>
               {head}
-              <p className="font-display mt-4 text-[clamp(1.2rem,3vw,2rem)] italic text-[#e9dfc6]">
-                {game.night.charmedTonightIds.length > 0
-                  ? "Le Joueur de Flûte a charmé ses joueurs pour cette nuit."
-                  : "Tous les joueurs en vie sont déjà charmés."}
-              </p>
               <div className="mt-6">
                 <ActionButton onClick={() => advanceNight(game)}>Passer au tour suivant</ActionButton>
               </div>
@@ -1839,15 +1882,11 @@ function TurnControlsInner({
           <ControlPlaque>
             {head}
             <NameGrid players={candidates} selectedIds={multiSel} onTap={toggleFlute} />
-            <p className="mt-4 text-[clamp(0.85rem,1.9vw,1.05rem)] text-[#b9c2dc]">
-              {remaining === 1
-                ? "Touchez le second joueur charmé cette nuit — le charme est cumulatif."
-                : candidates.length === 1
-                  ? "Touchez le dernier joueur à charmer — le charme est cumulatif."
-                  : "Touchez les deux joueurs charmés cette nuit — le charme est cumulatif."}
-              {game.charmedIds.length > 0 &&
-                ` Déjà charmés : ${game.charmedIds.map((id) => nameOf(id)).filter(Boolean).join(", ")}.`}
-            </p>
+            {game.charmedIds.length > 0 && (
+              <p className="mt-4 text-[clamp(0.85rem,1.9vw,1.05rem)] text-[#b9c2dc]">
+                Déjà charmés : {game.charmedIds.map((id) => nameOf(id)).filter(Boolean).join(", ")}
+              </p>
+            )}
             <div className="mt-5">
               <ActionButton
                 guarded
@@ -1874,10 +1913,6 @@ function TurnControlsInner({
         return (
           <ControlPlaque>
             {head}
-            <p className="mt-4 text-[clamp(0.95rem,2.2vw,1.2rem)] leading-relaxed text-[#e9dfc6]">
-              Pas d'appel de nuit pour ce rôle : le Comédien est rappelé maintenant, puis il se rendort.{" "}
-              {step.roleId ? borrowedPassiveNote(step.roleId) : ""}
-            </p>
             <div className="mt-6">
               <ActionButton onClick={() => advanceNight(game)}>Il se rendort — tour suivant</ActionButton>
             </div>
@@ -1887,10 +1922,6 @@ function TurnControlsInner({
         return (
           <ControlPlaque>
             {head}
-            <p className="mt-4 text-[clamp(0.95rem,2.2vw,1.2rem)] leading-relaxed text-[#e9dfc6]">
-              Les deux amoureux désignés par Cupidon se découvrent du regard, en silence. L'écran ne nomme personne :
-              leur lien reste leur secret.
-            </p>
             <div className="mt-6">
               <ActionButton onClick={() => advanceNight(game)}>Ils se sont reconnus — tour suivant</ActionButton>
             </div>
@@ -1900,13 +1931,6 @@ function TurnControlsInner({
         return (
           <ControlPlaque>
             {head}
-            <p className="mt-4 text-[clamp(0.95rem,2.2vw,1.2rem)] leading-relaxed text-[#e9dfc6]">
-              Le Juge Bègue montre son signe secret au narrateur, qui le mémorise : le jour où il le refera pendant
-              un vote, le bouton « second vote » de l'écran de vote le déclenchera.
-              {game.judgeUsed
-                ? " Le second vote a déjà été exigé dans cette partie : le signe ne servira plus, pouvoir commun au vrai Juge et au Comédien-Juge."
-                : ""}
-            </p>
             <div className="mt-6">
               <ActionButton onClick={() => advanceNight(game)}>Signe noté — tour suivant</ActionButton>
             </div>
@@ -1917,10 +1941,6 @@ function TurnControlsInner({
         return (
           <ControlPlaque>
             {head}
-            <p className="mt-4 text-[clamp(0.95rem,2.2vw,1.2rem)] leading-relaxed text-[#e9dfc6]">
-              Ils se réveillent ensemble et se reconnaissent, en silence. L'écran ne nomme personne : leur lien
-              reste leur secret.
-            </p>
             <div className="mt-6">
               <ActionButton onClick={() => advanceNight(game)}>Ils se sont reconnus — tour suivant</ActionButton>
             </div>
@@ -1930,11 +1950,6 @@ function TurnControlsInner({
         return (
           <ControlPlaque>
             {head}
-            <p className="mt-4 text-[clamp(0.95rem,2.2vw,1.2rem)] leading-relaxed text-[#e9dfc6]">
-              Le narrateur retient sa place autour de la table. Dès l'aube, juste après la révélation des victimes,
-              l'ours grognera tout seul si un Loup-Garou vivant est l'un de ses voisins — l'annonce de l'aube le
-              signalera.
-            </p>
             <div className="mt-6">
               <ActionButton onClick={() => advanceNight(game)}>Place notée — tour suivant</ActionButton>
             </div>
@@ -1944,10 +1959,6 @@ function TurnControlsInner({
         return (
           <ControlPlaque>
             {head}
-            <p className="mt-4 text-[clamp(0.95rem,2.2vw,1.2rem)] leading-relaxed text-[#e9dfc6]">
-              Les joueurs charmés par le Joueur de Flûte se réveillent et se reconnaissent, en silence. L'écran ne
-              nomme personne : le charme reste secret.
-            </p>
             <div className="mt-6">
               <ActionButton onClick={() => advanceNight(game)}>Ils se sont reconnus — tour suivant</ActionButton>
             </div>
@@ -1972,7 +1983,7 @@ function TurnControlsInner({
   if (game.phase === "mayor_election") {
     return (
       <ControlPlaque>
-        <PlaqueHead kicker={`Jour ${game.round} · Élection du Maire`} call="Après les débats et le vote à main levée, touchez le joueur élu : sa voix comptera double. En cas d'égalité, revotez entre les ex æquo." />
+        <PlaqueHead kicker={`Jour ${game.round} · Élection du Maire`} />
         <NameGrid
           players={alive}
           selectedIds={game.mayorId ? [game.mayorId] : []}
@@ -1998,7 +2009,7 @@ function TurnControlsInner({
                 // et le fil d'étapes du narrateur.
                 nightStepPlan: nightStepPlanOf(game),
                 scene: "night",
-                sceneText: "La nuit tombe sur Thiercelieux… Le village s'endort.",
+                sceneText: "La nuit tombe sur Thiercelieux… Le village s’endort.",
                 journal: journal(game, `${mayor?.name ?? "?"} est élu Maire du village.`),
               });
             }}
@@ -2013,10 +2024,16 @@ function TurnControlsInner({
   if (game.phase === "dawn") {
     return (
       <ControlPlaque>
-        <PlaqueHead kicker={`Jour ${game.round} · L'aube`} call="Quand le village a fini de réagir, continuez la partie." />
+        <PlaqueHead kicker={`Jour ${game.round} · L’aube`} />
         <div className="mt-5">
           <ActionButton guarded onClick={() => save(continueFlow(game, "debate"))}>
-            {game.pendingHunterId ? "Le Chasseur va tirer" : game.pendingMayorDeath ? "Succession du Maire" : "Ouvrir les débats"}
+            {continueFlowEndsGame(game)
+              ? "Continuer"
+              : game.pendingHunterId
+                ? "Le Chasseur va tirer"
+                : game.pendingMayorDeath
+                  ? "Succession du Maire"
+                  : "Ouvrir les débats"}
           </ActionButton>
         </div>
       </ControlPlaque>
@@ -2028,11 +2045,7 @@ function TurnControlsInner({
     const target = game.players.find((p) => p.id === pickSel);
     return (
       <ControlPlaque>
-        <PlaqueHead
-          kicker="Dernière volonté"
-          call={`${hunter?.name ?? "Le Chasseur"}, en mourant, désigne un joueur et l'élimine sur-le-champ. Touchez sa cible.`}
-          portraitRoleId="chasseur"
-        />
+        <PlaqueHead kicker="Dernière volonté du Chasseur" portraitRoleId="chasseur" />
         <NameGrid players={alive.filter((p) => p.id !== hunter?.id)} selectedIds={pickSel ? [pickSel] : []} onTap={(p) => setPickSel(p.id)} />
         <div className="mt-6">
           <ActionButton
@@ -2061,7 +2074,7 @@ function TurnControlsInner({
   if (game.phase === "mayor_succession") {
     return (
       <ControlPlaque>
-        <PlaqueHead kicker="Succession du Maire" call="Avant de quitter le village, le Maire désigne son successeur. Touchez le joueur qu'il a choisi." />
+        <PlaqueHead kicker="Succession du Maire" />
         <NameGrid
           players={alive}
           selectedIds={[]}
@@ -2080,7 +2093,7 @@ function TurnControlsInner({
   if (game.phase === "day_debate") {
     return (
       <ControlPlaque>
-        <PlaqueHead kicker={`Jour ${game.round} · Débats`} call="Le village débat : qui sont les loups ? Quand les accusations ont assez fusé, passez au vote." />
+        <PlaqueHead kicker={`Jour ${game.round} · Débats`} />
         {/* Sur la table, les prénoms sont déjà sur les maisons : pas de
             rangée de noms, la plaque reste basse. */}
         {variant !== "table" && (
@@ -2094,7 +2107,7 @@ function TurnControlsInner({
         </div>
         )}
         <div className={variant === "table" ? "mt-3" : "mt-6"}>
-          <ActionButton guarded onClick={() => save({ ...game, phase: "day_vote", scene: "vote", sceneText: "Le village passe au vote. Qui sera condamné ?" })}>
+          <ActionButton guarded onClick={() => save({ ...game, phase: "day_vote", scene: "vote", announcement: null, sceneText: "Le village passe au vote. Qui sera condamné ?" })}>
             Passer au vote
           </ActionButton>
         </div>
@@ -2122,18 +2135,32 @@ function TurnControlsInner({
     // plaque garde sa colonne unique qui défile.
     const voteTwoColTv = alive.length >= 5;
     const voteDenseTv = alive.length >= 13;
+    // Très grande partie : à 25 vivants, deux colonnes de lignes de
+    // 28 px dépassent les 540 px de la TV (13 lignes × 28 + en-tête,
+    // statut et bouton) — trois colonnes dès 25, lignes encore
+    // resserrées dès 37 (13 lignes à 47 vivants), bouton du bas masqué
+    // sur TV à ce palier (chaque ligne garde son « Éliminer »).
+    const voteThreeColTv = alive.length >= 25;
+    const voteVeryDenseTv = alive.length >= 37;
     // Classes TV mutuellement exclusives par densité : empiler
     // tv:py-1.5 et tv:py-[3px] laisserait l'ordre de la feuille de
     // style décider, et la plaque déborderait sans qu'on sache pourquoi.
-    const voteBtnTv = voteDenseTv
-      ? "tv:h-[26px] tv:min-h-0 tv:w-[26px]"
-      : voteTwoColTv
-        ? "tv:h-8 tv:min-h-0 tv:w-8"
-        : "tv:h-9 tv:min-h-0 tv:w-9";
+    const voteBtnTv = voteVeryDenseTv
+      ? "tv:h-[22px] tv:min-h-0 tv:w-[22px]"
+      : voteDenseTv
+        ? "tv:h-[26px] tv:min-h-0 tv:w-[26px]"
+        : voteTwoColTv
+          ? "tv:h-8 tv:min-h-0 tv:w-8"
+          : "tv:h-9 tv:min-h-0 tv:w-9";
+    // Cohérence du compte, comme sur le téléphone : mains comparées aux
+    // votants possibles (« ne vote pas » du Bouc et Idiot gracié exclus,
+    // déjà publics) ; seconde voix du Maire / du désigné seulement s'il
+    // peut voter. Le +2 du Corbeau n'est pas une main.
+    const check = voteCountCheck(game, votes, mayorTargetId, doubleTargetId);
     const totalFor = (p: Player) => {
       let total = votes[p.id] ?? 0;
-      if (mayor && mayorTargetId === p.id) total += 1;
-      if (doubleVoter && doubleTargetId === p.id) total += 1;
+      if (check.mayorCounts && mayorTargetId === p.id) total += 1;
+      if (check.doubleCounts && doubleTargetId === p.id) total += 1;
       if (p.id === game.crowTargetId) total += 2;
       return total;
     };
@@ -2167,23 +2194,15 @@ function TurnControlsInner({
     };
     return (
       <ControlPlaque>
-        <PlaqueHead
-          kicker={`Jour ${game.round} · Le vote`}
-          compactTv={voteTwoColTv}
-          call="Compte les voix à main levée avec les + / −, main du Maire comprise, puis touche la couronne sur le joueur pour lequel le Maire a voté : sa voix compte double. En cas d'égalité, le Maire tranche — sauf si le Bouc Émissaire est en vie : c'est lui qui tombe."
-        />
+        <PlaqueHead kicker={`Jour ${game.round} · Le vote`} />
         {game.boucDesignationPending && (
           <div className="mx-auto mt-4 max-w-3xl rounded-xl border border-[#6d5c2e] bg-black/35 px-5 py-4 tv:mt-2 tv:px-4 tv:py-2.5">
             <div className="flex items-center justify-center gap-3">
               <span className="flicker inline-flex shrink-0 tv:hidden">
                 <RolePortrait roleId="bouc_emissaire" camp="village" size="md" />
               </span>
-              <p className="text-left text-[clamp(0.95rem,2.2vw,1.2rem)] leading-relaxed text-[#e9dfc6] tv:text-[0.95rem] tv:leading-snug">
-                Le <strong className="text-[#f5edd6]">Bouc Émissaire</strong>, en mourant, désigne{" "}
-                <strong className="text-[#f5edd6]">un joueur</strong> : à ce vote, ce joueur{" "}
-                <strong className="text-[#f5edd6]">votera double</strong>, ou{" "}
-                <strong className="text-[#f5edd6]">ne votera pas du tout</strong>, selon son choix. Touchez son
-                nom, puis le choix du Bouc Émissaire.
+              <p className="font-sc text-[clamp(1rem,2.4vw,1.4rem)] uppercase tracking-[0.24em] text-[#e9d9a8]">
+                Bouc Émissaire
               </p>
             </div>
             <NameGrid
@@ -2201,7 +2220,7 @@ function TurnControlsInner({
                       doubleVoteId: boucSel,
                       noVoteIds: [],
                       boucDesignationPending: false,
-                      journal: journal(game, `Le Bouc Émissaire désigne ${nameOf(boucSel)} : il votera double à ce vote.`),
+                      journal: journal(game, `Le Bouc Émissaire désigne ${nameOf(boucSel)} : il votera double à ce vote.`),
                     });
                     setBoucSel(null);
                   }}
@@ -2216,7 +2235,7 @@ function TurnControlsInner({
                       doubleVoteId: null,
                       noVoteIds: [boucSel],
                       boucDesignationPending: false,
-                      journal: journal(game, `Le Bouc Émissaire désigne ${nameOf(boucSel)} : il ne votera pas à ce vote.`),
+                      journal: journal(game, `Le Bouc Émissaire désigne ${nameOf(boucSel)} : il ne votera pas à ce vote.`),
                     });
                     setBoucSel(null);
                   }}
@@ -2229,23 +2248,18 @@ function TurnControlsInner({
         )}
         {!game.boucDesignationPending && game.noVoteIds.length > 0 && (
           <p className="mt-3 text-[clamp(0.9rem,2vw,1.1rem)] leading-relaxed text-[#eec27a] tv:mt-1.5 tv:text-[0.92rem] tv:leading-snug">
-            Ne vote pas à ce vote (désigné par le Bouc Émissaire en mourant) :{" "}
+            Ne vote pas :{" "}
             {game.noVoteIds.map((id) => nameOf(id)).filter(Boolean).join(", ")}.
           </p>
         )}
         {!game.boucDesignationPending && doubleVoter && (
           <p className="mt-3 text-[clamp(0.9rem,2vw,1.1rem)] leading-relaxed text-[#eec27a] tv:mt-1.5 tv:text-[0.92rem] tv:leading-snug">
-            {doubleVoter.name} vote double à ce vote (désigné par le Bouc Émissaire en mourant) : touchez le
-            bouton « ×2 » sur le joueur pour lequel il a voté.
+            {doubleVoter.name} vote double
           </p>
         )}
         {crowTarget && (
           <p className={`mt-3 text-[clamp(0.9rem,2vw,1.1rem)] leading-relaxed text-[#d9cdf5] tv:text-[0.92rem] tv:leading-snug ${voteDenseTv ? "tv:mt-0.5" : "tv:mt-1.5"}`}>
-            <span className="tv:hidden">
-              Le Corbeau a désigné {crowTarget.name} cette nuit : il part avec 2 voix de plus contre lui, déjà
-              ajoutées à son total.
-            </span>
-            <span className="hidden tv:inline">Corbeau : {crowTarget.name} part avec +2 voix, déjà ajoutées.</span>
+            Corbeau : {crowTarget.name} +2 voix
           </p>
         )}
         <div className={`flex flex-col items-center ${game.boucDesignationPending ? "tv:hidden" : "tv:flex-row tv:flex-wrap tv:justify-center tv:gap-x-3"}`}>
@@ -2254,14 +2268,11 @@ function TurnControlsInner({
             <GhostAction compactTv={voteTwoColTv} onClick={() => save({ ...game, judgeUsed: true, secondVotePending: true })}>
               Le Juge Bègue exige un second vote
             </GhostAction>
-            <span className={`text-[clamp(0.85rem,1.9vw,1.05rem)] text-[#b9c2dc] ${voteTwoColTv ? "tv:hidden" : ""}`}>
-              S'il fait son signe secret pendant ce vote : un second vote suivra, sans débats.
-            </span>
           </div>
         )}
         {game.secondVotePending && (
           <div className="mt-3 flex flex-wrap items-center justify-center gap-3 tv:mt-1.5">
-            <p className="text-[clamp(0.9rem,2vw,1.1rem)] text-[#eec27a] tv:text-[0.92rem]">Le Juge Bègue a fait son signe : un second vote suivra celui-ci.</p>
+            <p className="text-[clamp(0.9rem,2vw,1.1rem)] text-[#eec27a] tv:text-[0.92rem]">Second vote à suivre</p>
             <GhostAction compactTv={voteTwoColTv} onClick={() => save({ ...game, judgeUsed: false, secondVotePending: false })}>
               Annuler le second vote (erreur de touche)
             </GhostAction>
@@ -2278,14 +2289,14 @@ function TurnControlsInner({
               <span className="inline-flex items-center gap-2.5">
                 <RolePortrait roleId="servante" camp="village" size="thumb" className={voteDenseTv ? "tv:h-5 tv:w-5" : "tv:h-6 tv:w-6"} />
                 {servanteSwap
-                  ? "Noté : la Servante Dévouée prendra la place du mort"
+                  ? "Noté : la Servante Dévouée prendra la place du mort"
                   : "La Servante Dévouée prend la place du mort"}
               </span>
             </GhostAction>
           </div>
         )}
         </div>
-        <div className={`mt-5 space-y-2.5 ${voteDenseTv ? "tv:mt-1 tv:grid tv:grid-cols-2 tv:gap-x-3 tv:gap-y-[1px] tv:space-y-0" : voteTwoColTv ? "tv:mt-2.5 tv:grid tv:grid-cols-2 tv:gap-x-3 tv:gap-y-1.5 tv:space-y-0" : "tv:mt-3 tv:space-y-1.5"} ${game.boucDesignationPending ? "tv:hidden" : ""}`}>
+        <div className={`mt-5 space-y-2.5 ${voteThreeColTv ? "tv:mt-1 tv:grid tv:grid-cols-3 tv:gap-x-2 tv:gap-y-[1px] tv:space-y-0" : voteDenseTv ? "tv:mt-1 tv:grid tv:grid-cols-2 tv:gap-x-3 tv:gap-y-[1px] tv:space-y-0" : voteTwoColTv ? "tv:mt-2.5 tv:grid tv:grid-cols-2 tv:gap-x-3 tv:gap-y-1.5 tv:space-y-0" : "tv:mt-3 tv:space-y-1.5"} ${game.boucDesignationPending ? "tv:hidden" : ""}`}>
           {alive.map((p) => {
             const counted = votes[p.id] ?? 0;
             const total = totalFor(p);
@@ -2295,7 +2306,7 @@ function TurnControlsInner({
                 key={p.id}
                 className={`flex flex-wrap items-center justify-center gap-x-3 gap-y-2 rounded-xl border border-[#e9d9a8]/20 bg-black/35 px-4 py-2.5 max-[480px]:gap-x-2 max-[480px]:px-2.5 ${voteDenseTv ? "tv:flex-nowrap tv:gap-x-1.5 tv:px-2.5 tv:py-[1px]" : voteTwoColTv ? "tv:flex-nowrap tv:gap-x-1.5 tv:px-2.5 tv:py-1" : "tv:gap-x-2 tv:px-3 tv:py-1.5"}`}
               >
-                <span className={`font-display min-w-[7rem] flex-1 text-left max-[480px]:min-w-0 text-[clamp(1.05rem,2.5vw,1.5rem)] text-[#f5edd6] ${voteDenseTv ? "tv:min-w-0 tv:truncate tv:text-[0.98rem] tv:leading-tight" : voteTwoColTv ? "tv:min-w-0 tv:truncate tv:text-[1.02rem] tv:leading-tight" : "tv:min-w-[5.5rem] tv:text-[1.05rem]"}`}>
+                <span className={`font-display min-w-[7rem] flex-1 text-left max-[480px]:min-w-0 text-[clamp(1.05rem,2.5vw,1.5rem)] text-[#f5edd6] [overflow-wrap:anywhere] ${voteVeryDenseTv ? "tv:min-w-0 tv:truncate tv:text-[0.85rem] tv:leading-tight" : voteThreeColTv ? "tv:min-w-0 tv:truncate tv:text-[0.9rem] tv:leading-tight" : voteDenseTv ? "tv:min-w-0 tv:truncate tv:text-[0.98rem] tv:leading-tight" : voteTwoColTv ? "tv:min-w-0 tv:truncate tv:text-[1.02rem] tv:leading-tight" : "tv:min-w-[5.5rem] tv:text-[1.05rem]"}`}>
                   {p.name}
                   {p.isMayor && <Crown size={16} aria-label="Maire" className="ml-2 inline text-[var(--accent-hi)]" />}
                   {playerHasRolePower(game, p, "idiot") && p.idiotRevealed && (
@@ -2310,7 +2321,7 @@ function TurnControlsInner({
                     type="button"
                     aria-label={`Voix du Maire pour ${p.name}`}
                     aria-pressed={mayorTargetId === p.id}
-                    title="Le Maire a voté pour ce joueur : sa voix compte double (+1)"
+                    title="Le Maire a voté pour ce joueur : sa voix compte double (+1)"
                     onClick={() => setMayorTargetId(mayorTargetId === p.id ? null : p.id)}
                     className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border transition active:scale-95 focus:outline-none focus:ring-4 focus:ring-[var(--accent)] ${voteBtnTv} ${
                       mayorTargetId === p.id
@@ -2326,7 +2337,7 @@ function TurnControlsInner({
                     type="button"
                     aria-label={`Vote double de ${doubleVoter.name} pour ${p.name}`}
                     aria-pressed={doubleTargetId === p.id}
-                    title={`${doubleVoter.name} a voté pour ce joueur : son vote compte double (+1)`}
+                    title={`${doubleVoter.name} a voté pour ce joueur : son vote compte double (+1)`}
                     onClick={() => setDoubleTargetId(doubleTargetId === p.id ? null : p.id)}
                     className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border text-[14px] font-semibold transition active:scale-95 focus:outline-none focus:ring-4 focus:ring-[var(--accent)] ${voteBtnTv} ${
                       doubleTargetId === p.id
@@ -2373,7 +2384,7 @@ function TurnControlsInner({
                     </ActionButton>
                     <button
                       type="button"
-                      aria-label={`Annuler l'élimination de ${p.name}`}
+                      aria-label={`Annuler l’élimination de ${p.name}`}
                       title="Annuler"
                       onClick={disarmConfirm}
                       className={`flex shrink-0 items-center justify-center rounded-full border border-[#e9d9a8]/35 bg-black/50 px-4 py-2.5 text-[clamp(0.95rem,2.2vw,1.3rem)] text-[#f5edd6] transition active:scale-95 focus:outline-none focus:ring-4 focus:ring-[var(--accent)] ${voteTwoColTv ? "tv:min-h-0 tv:px-2.5 tv:py-[3px] tv:text-[0.92rem]" : ""}`}
@@ -2399,6 +2410,26 @@ function TurnControlsInner({
             );
           })}
         </div>
+        {!game.boucDesignationPending && (
+          <p
+            role="status"
+            className={`mt-3 text-[clamp(0.9rem,2vw,1.1rem)] leading-relaxed tv:text-[0.92rem] tv:leading-snug ${voteDenseTv ? "tv:mt-1" : "tv:mt-2"} ${
+              check.overBy > 0 || check.mayorWithoutHand || check.doubleWithoutHand || check.mayorCannotVote || check.doubleCannotVote || (pickSel && check.missing > 0)
+                ? "text-[#eec27a]"
+                : "text-[#b9c2dc]"
+            }`}
+          >
+            Mains comptées : {check.hands} sur {check.eligible} votant{check.eligible > 1 ? "s" : ""} possible{check.eligible > 1 ? "s" : ""}
+            {check.overBy > 0 && <> — trop de mains, recomptez avant d’éliminer</>}
+            {check.mayorWithoutHand && <> — couronne sans main comptée pour {check.mayorWithoutHand} (la main du Maire se compte aussi)</>}
+            {check.doubleWithoutHand && <> — ×2 sans main comptée pour {check.doubleWithoutHand} (sa main se compte aussi)</>}
+            {check.mayorCannotVote && <> — couronne posée mais le Maire ne vote pas : elle ne compte pas</>}
+            {check.doubleCannotVote && <> — ×2 posé mais le désigné ne vote pas : il ne compte pas</>}
+            {pickSel && check.missing > 0 && (
+              <> — avant de confirmer : {check.missing} voix non comptée{check.missing > 1 ? "s" : ""} (abstentions ou compte incomplet ?)</>
+            )}
+          </p>
+        )}
         {tied && maxTotal > 0 && (
           <p role="alert" className={`mt-4 text-[clamp(0.9rem,2vw,1.1rem)] leading-relaxed text-[#eec27a] tv:text-[0.92rem] tv:leading-snug ${voteDenseTv ? "tv:mt-1" : "tv:mt-2"} ${game.boucDesignationPending ? "tv:hidden" : ""}`}>
             {/* Sans nommer le Bouc Émissaire vivant : cet écran est
@@ -2406,14 +2437,14 @@ function TurnControlsInner({
             <span className={voteTwoColTv ? "tv:hidden" : ""}>
               Égalité entre {leaders.map((p) => p.name).join(", ")} ({maxTotal} voix).{" "}
               {bouc
-                ? "C'est le Bouc Émissaire qui tombe à leur place."
+                ? "C’est le Bouc Émissaire qui tombe à leur place."
                 : mayor
-                  ? `C'est au Maire (${mayor.name}) de trancher entre les ex æquo : touchez « Éliminer » sur le joueur qu'il désigne.`
-                  : "Sans Maire pour trancher, second tour entre les ex æquo, puis recomptez les voix."}
+                  ? `Le Maire (${mayor.name}) tranche entre les ex æquo.`
+                  : "Second tour entre les ex æquo."}
             </span>
             {voteTwoColTv && (
               <span className="hidden tv:inline">
-                Égalité entre {leaders.map((p) => p.name).join(", ")} ({maxTotal} voix) :{" "}
+                Égalité entre {leaders.map((p) => p.name).join(", ")} ({maxTotal} voix) :{" "}
                 {bouc
                   ? "le Bouc Émissaire tombe à leur place."
                   : mayor
@@ -2445,8 +2476,8 @@ function TurnControlsInner({
               <span className="inline-flex items-center gap-2.5">
                 <RolePortrait roleId="bouc_emissaire" camp="village" size="thumb" className={voteDenseTv ? "tv:h-5 tv:w-5" : "tv:h-6 tv:w-6"} />
                 {pickSel === bouc.id
-                  ? "Confirmer : éliminer le Bouc Émissaire ?"
-                  : "Éliminer le Bouc Émissaire — c'est lui qui tombe en cas d'égalité"}
+                  ? "Confirmer : éliminer le Bouc Émissaire ?"
+                  : "Éliminer le Bouc Émissaire — c’est lui qui tombe en cas d’égalité"}
               </span>
             </ActionButton>
           </div>
@@ -2456,7 +2487,7 @@ function TurnControlsInner({
             ligne du condamné montre « Confirmer / Annuler ») ; second
             toucher, il élimine. Avant, il éliminait en un seul
             toucher, contournant la confirmation des lignes. */}
-        <div className={`mt-6 ${voteDenseTv ? "tv:mt-1.5" : "tv:mt-2.5"} ${tied && maxTotal > 0 ? "hidden" : ""} ${game.boucDesignationPending ? "tv:hidden" : ""}`}>
+        <div className={`mt-6 ${voteDenseTv ? "tv:mt-1.5" : "tv:mt-2.5"} ${tied && maxTotal > 0 ? "hidden" : ""} ${game.boucDesignationPending || voteVeryDenseTv ? "tv:hidden" : ""}`}>
           <ActionButton
             compactTv={voteTwoColTv}
             guarded
@@ -2472,11 +2503,11 @@ function TurnControlsInner({
             }}
           >
             {maxTotal === 0
-              ? "Compte d'abord les voix"
+              ? "Compte d’abord les voix"
               : tied
-                ? "Égalité : départage les candidats"
+                ? "Égalité : départage les candidats"
                 : pickSel === leader?.id
-                  ? `Confirmer : éliminer ${leader?.name} (${maxTotal} voix) ?`
+                  ? `Confirmer : éliminer ${leader?.name} (${maxTotal} voix) ?`
                   : `Éliminer ${leader?.name} (${maxTotal} voix)`}
           </ActionButton>
         </div>

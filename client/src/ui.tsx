@@ -1,11 +1,71 @@
 // Shared narrator UI pieces: player chips, pickers, buttons, chapter cards.
 
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react";
-import { Crown, Heart, Maximize, Minimize } from "lucide-react";
+import { ChevronDown, ChevronUp, Crown, Heart, Maximize, Minimize, RectangleHorizontal, RectangleVertical } from "lucide-react";
 import type { GameState, Player } from "./game";
-import { roleOf } from "./game";
+import { applyPlayerRenames, movePlayerSeat, roleOf } from "./game";
 import { OrnamentRule, RoleMedallion } from "./icons";
 import { armAdvanceGuard, claimAdvance } from "./tapGuard";
+import { truncateUtf16 } from "./text";
+
+/**
+ * Roulette horizontale (accueil, règles, personnages, texte du
+ * narrateur) : fondu discret sur le bord où
+ * il reste des cartes à découvrir, et molette verticale convertie en
+ * défilement horizontal quand le pointeur est dessus — sans jamais
+ * piéger la page : aux extrémités, son défilement reprend ses droits.
+ */
+export function useRouletteEdges<T extends HTMLElement>(dep: unknown) {
+  const ref = useRef<T | null>(null);
+  const [edges, setEdges] = useState({ left: false, right: false });
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) {
+      setEdges({ left: false, right: false });
+      return;
+    }
+    const update = () => {
+      const max = el.scrollWidth - el.clientWidth;
+      setEdges({ left: el.scrollLeft > 4, right: el.scrollLeft < max - 4 });
+    };
+    update();
+    el.addEventListener("scroll", update, { passive: true });
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
+    observer?.observe(el);
+    window.addEventListener("resize", update);
+    return () => {
+      el.removeEventListener("scroll", update);
+      observer?.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, [dep]);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || Math.abs(e.deltaX) > Math.abs(e.deltaY) || e.deltaY === 0) return;
+      // Dans les Règles, les Personnages et le Texte du narrateur, la
+      // molette sur la case / carte ouverte (titre compris) fait
+      // défiler le texte dedans ;
+      // elle ne doit pas être convertie en swipe. Sur une case
+      // refermée, elle tourne la roulette comme avant.
+      if (
+        e.target instanceof Element &&
+        e.target.closest(".rules-card, .role-card, .narrator-card")?.querySelector('[aria-expanded="true"]')
+      ) return;
+      const max = el.scrollWidth - el.clientWidth;
+      if (max <= 0) return;
+      const delta = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaMode === 2 ? e.deltaY * el.clientWidth : e.deltaY;
+      const canScroll = delta > 0 ? el.scrollLeft < max - 1 : el.scrollLeft > 1;
+      if (!canScroll) return;
+      e.preventDefault();
+      el.scrollLeft += delta;
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [dep]);
+  return { ref, edges };
+}
 
 /**
  * Comportement d'une vraie fenêtre modale (pavé du code, placement des
@@ -119,6 +179,12 @@ export function useLiveAnnouncement(text: string | null) {
   useEffect(() => {
     const node = document.createElement("div");
     node.className = "sr-only";
+    // sr-only la garerait à -1px,-1px (hors cadre, marge d'overscan TV) :
+    // on la pose au centre de l'écran, toujours invisible (clip).
+    node.style.position = "fixed";
+    node.style.left = "50%";
+    node.style.top = "50%";
+    node.style.margin = "0";
     node.setAttribute("aria-live", "polite");
     node.setAttribute("aria-atomic", "true");
     document.body.appendChild(node);
@@ -358,7 +424,7 @@ export function FullscreenButton({
         aria-label={label}
         aria-pressed={active}
         onClick={toggle}
-        className={`flex min-h-11 min-w-11 items-center justify-center rounded-full border border-[#ece1c6]/20 bg-black/35 p-2 text-[#ece1c6]/75 backdrop-blur transition hover:bg-black/60 hover:text-[#ece1c6] focus:outline-none focus:ring-4 focus:ring-[var(--accent)] ${className ?? ""}`}
+        className={`flex min-h-11 min-w-11 items-center justify-center rounded-full border border-[#ece1c6]/25 bg-black/60 p-2 text-[#ece1c6] backdrop-blur transition hover:bg-black/80 focus:outline-none focus:ring-4 focus:ring-[var(--accent)] ${className ?? ""}`}
       >
         <Icon size={16} aria-hidden />
       </button>
@@ -377,20 +443,143 @@ export function FullscreenButton({
   );
 }
 
+/* Orientation de l'écran public, au choix du narrateur : « Paysage »
+   ou « Portrait », quel que soit le sens dans lequel l'appareil est
+   tenu. L'API d'orientation du navigateur est inutilisable ici
+   (plein écran exigé sur Android, absente sur iPhone) : quand le sens
+   choisi ne correspond pas à celui de l'écran, la surface publique
+   pivote d'un quart de tour en CSS, dimensions échangées — le décor,
+   les plaques et les touches suivent, les boutons du coin (plein
+   écran, retour, ce bouton) restent dans le sens de l'appareil pour
+   rester lisibles et touchables. Le choix est retenu sur l'appareil,
+   TV comprise : la télécommande bascule comme le doigt. */
+export type ProjectionOrientation = "paysage" | "portrait";
+
+const ORIENTATION_KEY = "loup-garou-projection-orientation";
+
+function storedOrientation(): ProjectionOrientation | null {
+  try {
+    const raw = window.localStorage.getItem(ORIENTATION_KEY);
+    return raw === "paysage" || raw === "portrait" ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function viewportIsPortrait(): boolean {
+  return window.matchMedia("(orientation: portrait)").matches;
+}
+
+export function useProjectionOrientation(): {
+  orientation: ProjectionOrientation;
+  toggleOrientation: () => void;
+  rotated: boolean;
+} {
+  const [orientation, setOrientation] = useState<ProjectionOrientation>(
+    () => storedOrientation() ?? (viewportIsPortrait() ? "portrait" : "paysage"),
+  );
+  const [viewportPortrait, setViewportPortrait] = useState(viewportIsPortrait);
+  useEffect(() => {
+    const query = window.matchMedia("(orientation: portrait)");
+    const sync = () => setViewportPortrait(query.matches);
+    query.addEventListener("change", sync);
+    sync();
+    return () => query.removeEventListener("change", sync);
+  }, []);
+  const toggleOrientation = () => {
+    setOrientation((prev) => {
+      const next: ProjectionOrientation = prev === "paysage" ? "portrait" : "paysage";
+      try {
+        window.localStorage.setItem(ORIENTATION_KEY, next);
+      } catch {
+        // Stockage refusé : le choix vaut pour cette session.
+      }
+      return next;
+    });
+  };
+  // Pivot seulement quand le sens choisi diffère de celui de l'écran :
+  // tourner physiquement l'appareil dans le sens choisi déplie la
+  // surface toute seule, sans toucher au bouton.
+  const rotated = (orientation === "paysage") === viewportPortrait;
+  return { orientation, toggleOrientation, rotated };
+}
+
+/** La surface publique, pivotée d'un quart de tour quand l'orientation
+ *  choisie ne correspond pas à celle de l'écran. Le transform fait de
+ *  ce cadre le repère des enfants en `fixed inset-0` (projection,
+ *  table, écran en pause, placement des joueurs) : ils remplissent le
+ *  cadre pivoté, pas l'écran physique. */
+export function OrientedPublicScreen({ rotated, children }: { rotated: boolean; children: ReactNode }) {
+  if (!rotated) return <>{children}</>;
+  return (
+    <div className="fixed left-1/2 top-1/2 z-0 h-[100dvw] w-[100dvh] origin-center -translate-x-1/2 -translate-y-1/2 rotate-90 overflow-hidden bg-black">
+      {children}
+    </div>
+  );
+}
+
+/** Bascule paysage / portrait de la projection, dans le coin de
+ *  l'écran public, à côté du plein écran — pastille étiquetée sur la
+ *  projection classique et l'écran collectif, simple icône sur la
+ *  table. L'étiquette dit le sens vers lequel on bascule. */
+export function OrientationButton({
+  orientation,
+  onToggle,
+  variant = "label",
+  className,
+}: {
+  orientation: ProjectionOrientation;
+  onToggle: () => void;
+  variant?: "label" | "icon";
+  className?: string;
+}) {
+  const next: ProjectionOrientation = orientation === "paysage" ? "portrait" : "paysage";
+  const label = next === "paysage" ? "Paysage" : "Portrait";
+  const Icon = next === "paysage" ? RectangleHorizontal : RectangleVertical;
+  if (variant === "icon") {
+    return (
+      <button
+        type="button"
+        aria-label={`Passer la projection en ${next}`}
+        title={`Projection en ${next}`}
+        onClick={onToggle}
+        className={`flex min-h-11 min-w-11 items-center justify-center rounded-full border border-[#ece1c6]/25 bg-black/60 p-2 text-[#ece1c6] backdrop-blur transition hover:bg-black/80 focus:outline-none focus:ring-4 focus:ring-[var(--accent)] ${className ?? ""}`}
+      >
+        <Icon size={16} aria-hidden />
+      </button>
+    );
+  }
+  return (
+    <button
+      type="button"
+      aria-label={`Passer la projection en ${next}`}
+      title={`Projection en ${next}`}
+      onClick={onToggle}
+      className={`flex items-center gap-2 rounded-full border border-[#c9a24b]/40 bg-black/60 px-4 py-2.5 text-sm text-[#ece1c6]/90 backdrop-blur transition hover:bg-black/80 focus:outline-none focus:ring-4 focus:ring-[var(--accent)] ${className ?? ""}`}
+    >
+      <Icon size={16} aria-hidden />
+      {label}
+    </button>
+  );
+}
+
 export function PrimaryButton({
   children,
   onClick,
   disabled,
   guarded,
+  autoFocus,
 }: {
   children: ReactNode;
   onClick: () => void;
   disabled?: boolean;
   guarded?: boolean;
+  autoFocus?: boolean;
 }) {
   return (
     <button
       type="button"
+      autoFocus={autoFocus}
       onClick={() => {
         if (guarded && !claimAdvance()) return;
         onClick();
@@ -440,9 +629,24 @@ export function GhostButton({
  * espaces intérieurs réduits à un seul, pour que « Jean  Luc »,
  * « jean luc » et « Jean Luc » soient reconnus comme le même prénom
  * partout où on renomme (préparation, distribution, fin de partie).
+ *
+ * Un prénom collé depuis une messagerie ou une note peut aussi porter
+ * des caractères invisibles (largeur zéro U+200B–U+200D, U+FEFF,
+ * lieur U+2060, trait d'union conditionnel U+00AD) qui rendent deux
+ * prénoms visuellement identiques mais « différents » pour le contrôle
+ * de doublons, et des contrôles directionnels (U+202A–U+202E,
+ * U+2066–U+2069, marques U+200E/U+200F/U+061C) qui réordonneraient
+ * l'affichage du nom sur la projection : tout cela est retiré. La
+ * normalisation NFC fait qu'« Élise » composé et décomposé sont le
+ * même prénom. Accents, traits d'union, apostrophes et espaces
+ * intérieurs des prénoms normaux ne changent pas.
  */
 export function normalizePlayerName(raw: string): string {
-  return raw.trim().replace(/\s+/g, " ");
+  return raw
+    .normalize("NFC")
+    .replace(/[\u200B-\u200F\uFEFF\u2060\u00AD\u202A-\u202E\u2066-\u2069\u061C]/g, "")
+    .trim()
+    .replace(/\s+/g, " ");
 }
 
 /** Clé de comparaison des prénoms : normalisée et sans casse. */
@@ -451,21 +655,29 @@ export function playerNameKey(raw: string): string {
 }
 
 /**
- * Modifier les prénoms des joueurs — proposé en fin de partie (avant de
- * recommencer) et à la distribution des cartes. Les prénoms se
- * corrigent en brouillon puis se valident d'un coup : aucun prénom
- * vide, aucun doublon, et rien n'est enregistré tant que le narrateur
- * n'a pas validé. Les joueurs gardent leur place, leur maison sur la
- * table et (à la distribution) la carte déjà attribuée.
+ * Modifier les prénoms des joueurs — proposé à la distribution des
+ * cartes, en pleine partie (panneau Joueurs du narrateur) et en fin de
+ * partie (avant de recommencer). Les prénoms se corrigent en brouillon
+ * puis se valident d'un coup : aucun prénom vide, aucun doublon, et
+ * rien n'est enregistré tant que le narrateur n'a pas validé. Les
+ * joueurs gardent leur place, leur maison sur la table, leur carte,
+ * leurs amoureux et la couronne ; la correction est journalisée et
+ * l'annonce en cours suit le nouveau prénom (voir applyPlayerRenames).
  */
 export function PlayerNamesEditor({
   game,
   save,
   onDone,
+  seatOrder = false,
 }: {
   game: GameState;
   save: (next: GameState) => void;
   onDone: () => void;
+  /** Flèches d'ordre assis dans chaque ligne (attribution, élection du
+   *  Maire : là où aucun autre écran ne les propose sans quitter le
+   *  fil). Les brouillons de prénoms suivent par identifiant, un
+   *  échange de places ne les perd pas. */
+  seatOrder?: boolean;
 }) {
   const [drafts, setDrafts] = useState<Record<string, string>>(() =>
     Object.fromEntries(game.players.map((p) => [p.id, p.name])),
@@ -476,14 +688,14 @@ export function PlayerNamesEditor({
   const validate = () => {
     const names = game.players.map((p) => normalizePlayerName(drafts[p.id] ?? ""));
     if (names.some((n) => n.length === 0)) {
-      setError("Chaque joueur doit garder un prénom : l'un des champs est vide.");
+      setError("Chaque joueur doit garder un prénom : l’un des champs est vide.");
       return;
     }
     const seen = new Set<string>();
     for (const n of names) {
       const key = playerNameKey(n);
       if (seen.has(key)) {
-        setError(`« ${n} » est déjà dans la liste : deux joueurs ne peuvent pas porter le même prénom.`);
+        setError(`« ${n} » est déjà dans la liste : deux joueurs ne peuvent pas porter le même prénom.`);
         return;
       }
       seen.add(key);
@@ -493,19 +705,30 @@ export function PlayerNamesEditor({
     // que le second toucher d'un double-toucher ne tombe pas sur le
     // bouton d'avancement remonté à cet endroit.
     armAdvanceGuard();
-    save({
-      ...game,
-      players: game.players.map((p, i) => ({ ...p, name: names[i] ?? p.name })),
-    });
+    // Renommage par le helper du moteur : journal de la correction dès
+    // que les cartes sont distribuées, annonce projetée / révélation
+    // du vote / cause de mort resynchronisées sur le nouveau prénom,
+    // historique du journal intact.
+    save(
+      applyPlayerRenames(
+        game,
+        game.players.map((p, i) => ({ id: p.id, name: names[i] ?? p.name })),
+      ),
+    );
     onDone();
   };
 
   return (
     <section className="panel texture-grain p-5" aria-label="Modifier les prénoms des joueurs">
       <p className="font-sc text-[12px] uppercase text-[var(--accent-hi)]">Les joueurs</p>
-      <h3 className="font-display mt-0.5 text-[21px] leading-tight">Modifier les prénoms</h3>
+      <h3 className="font-display mt-0.5 text-[21px] leading-tight">
+        {seatOrder ? "Modifier les prénoms et les places" : "Modifier les prénoms"}
+      </h3>
       <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
-        Corrige les prénoms, puis valide : chacun garde sa place autour de la table.
+        Corrige les prénoms, puis valide : chacun garde sa carte et ses liens. La correction est
+        notée au journal ; les anciennes entrées gardent l’ancien prénom.
+        {seatOrder &&
+          " Les flèches corrigent l’ordre assis (voisins de l’ours, trio du Renard, premier loup à gauche du Chevalier et ellipse de la table suivent ; les maisons déjà placées à la main restent attachées à leur joueur)."}
       </p>
       <ul ref={listRef} className="mt-3 divide-y divide-[var(--border)]">
         {game.players.map((p, i) => (
@@ -520,7 +743,7 @@ export function PlayerNamesEditor({
               spellCheck={false}
               autoComplete="off"
               enterKeyHint={i < game.players.length - 1 ? "next" : "done"}
-              onChange={(e) => setDrafts((d) => ({ ...d, [p.id]: e.target.value }))}
+              onChange={(e) => setDrafts((d) => ({ ...d, [p.id]: truncateUtf16(e.target.value, 40) }))}
               onKeyDown={(e) => {
                 // Entrée enchaîne sur le prénom suivant sans refermer
                 // le clavier ; sur le dernier, elle valide la liste.
@@ -533,6 +756,7 @@ export function PlayerNamesEditor({
               }}
               className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-[var(--text)]"
             />
+            {seatOrder && <SeatOrderButtons game={game} player={p} index={i} save={save} />}
           </li>
         ))}
       </ul>
@@ -548,6 +772,51 @@ export function PlayerNamesEditor({
         </div>
       </div>
     </section>
+  );
+}
+
+/**
+ * Flèches de correction de l'ordre assis : échangent le joueur avec
+ * son voisin dans la liste (voir movePlayerSeat). Proposées à la
+ * préparation et dans le panneau Joueurs du narrateur — jamais sur
+ * une surface publique. Cibles de 44 px, extrémités désactivées.
+ */
+export function SeatOrderButtons({
+  game,
+  player,
+  index,
+  save,
+}: {
+  game: GameState;
+  player: Player;
+  index: number;
+  save: (next: GameState) => void;
+}) {
+  const buttonClass =
+    "flex min-w-11 shrink-0 items-center justify-center rounded-lg px-1 py-1.5 text-[var(--dim)] transition hover:text-[var(--accent-hi)] disabled:opacity-25";
+  return (
+    <span className="flex shrink-0 items-center">
+      <button
+        type="button"
+        aria-label={`Monter ${player.name} dans l’ordre des places`}
+        title={`Monter ${player.name} dans l’ordre des places`}
+        disabled={index <= 0}
+        onClick={() => save(movePlayerSeat(game, player.id, -1))}
+        className={buttonClass}
+      >
+        <ChevronUp size={18} aria-hidden />
+      </button>
+      <button
+        type="button"
+        aria-label={`Descendre ${player.name} dans l’ordre des places`}
+        title={`Descendre ${player.name} dans l’ordre des places`}
+        disabled={index >= game.players.length - 1}
+        onClick={() => save(movePlayerSeat(game, player.id, 1))}
+        className={buttonClass}
+      >
+        <ChevronDown size={18} aria-hidden />
+      </button>
+    </span>
   );
 }
 
@@ -632,18 +901,20 @@ export function StepCard({
   call,
   children,
 }: {
-  kicker: string;
+  kicker?: string;
   title: string;
   call?: string;
   children?: ReactNode;
 }) {
   return (
     <section className="panel texture-grain p-5 sm:p-6">
-      <div className="flex items-center gap-3">
-        <span aria-hidden className="h-px w-6 bg-[#c9a24b]/50" />
-        <p className="font-sc text-[12.5px] uppercase text-[var(--accent-hi)]">{kicker}</p>
-      </div>
-      <h2 className="font-display mt-2 text-[27px] leading-[1.15] text-[var(--parchment)]">{title}</h2>
+      {kicker && (
+        <div className="flex items-center gap-3">
+          <span aria-hidden className="h-px w-6 bg-[#c9a24b]/50" />
+          <p className="font-sc text-[12.5px] uppercase text-[var(--accent-hi)]">{kicker}</p>
+        </div>
+      )}
+      <h2 className={`font-display text-[27px] leading-[1.15] text-[var(--parchment)] ${kicker ? "mt-2" : ""}`}>{title}</h2>
       {call && (
         <p className="font-display mt-2.5 text-[17.5px] italic leading-snug text-[#d9cfb2]">
           <span aria-hidden className="mr-1 text-[var(--accent)]">«&nbsp;</span>

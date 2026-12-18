@@ -4,11 +4,15 @@
 // une maison sur ce même village, elle se sélectionne, puis on la glisse
 // à la place du joueur autour de la table ; la maison de chaque joueur se
 // dresse juste devant lui, vers la place du village. Le jour, les
-// villageois se baladent sur la place ; à la tombée de la nuit ils
+// villageois se baladent sur la place et les morts y dérivent en
+// fantômes translucides — jamais sous leur forme de vivant, jamais
+// leur rôle — puis s'effacent à la tombée de la nuit ; à la tombée
+// de la nuit les vivants
 // rentrent chez eux, fenêtres allumées — un temps entier les montre tous
 // à leur maison, avant que le premier rôle ne sorte — puis, quand vient
 // le tour d'un personnage, son villageois sort de sa maison, les loups
-// sous forme de loups. Entre chaque rôle, un temps vide s'intercale :
+// sous forme de loups-garous, chacun au pelage de son rôle.
+// Entre chaque rôle, un temps vide s'intercale :
 // Voyante, « Suivant », personne dehors (tout le monde est rentré, rien
 // ne se montre), « Suivant », les Loups sortent — et entre la nuit et
 // le jour, un dernier temps « personne dehors » avant l'aube. Il n'y a
@@ -20,8 +24,7 @@
 // Tout se joue en touchant les maisons : élection du Maire, Voyante
 // (la carte sondée se dévoile en grand devant la maison concernée —
 // une seule carte par nuit : une fois retournée, toucher un autre
-// joueur ne dévoile rien, et le texte explicatif du moment se lit en
-// haut à gauche, sous le bouton « Placer les joueurs »),
+// joueur ne dévoile rien),
 // loups qui désignent leur victime, Cupidon qui lie deux personnages,
 // Renard qui clique un personnage (logo validé si un loup est à sa
 // droite ou à sa gauche, non validé sinon), Corbeau (sa carte se pose
@@ -53,12 +56,11 @@
 import { useEffect, useId, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { preventPublicContextMenu, useIdleCursor, useModalDialog } from "./ui";
-import { Bird, Check, ChevronLeft, ChevronRight, Crown, Heart, Moon, Move, PawPrint, Plus, RotateCcw, Shield, Skull, Sparkles, Star, X } from "lucide-react";
+import { Bird, Check, ChevronLeft, ChevronRight, Crown, Heart, Moon, Move, PawPrint, Plus, RotateCcw, Shield, Skull, Sparkles, Star, Volume2, VolumeX, X } from "lucide-react";
 import type { GameState, Player } from "./game";
 import {
 aliveRolePowerHolders,
 bearGrowlPlayers, comedienBorrowNote,
-comedienStepNote,
 fluteCandidates,
 fluteTurnDone,
 foxTrio,
@@ -85,15 +87,20 @@ continueFlow,
 dawnFromNight,
 goToStepState,
 hunterShotState,
+isRevealAnnouncement,
 mayorSuccessionState,
 startNight,
 voleurExchangeState,
 voteEliminationState,
 } from "./Play";
-import { OrnamentRule } from "./icons";
+import { OrnamentRule, SafeImage } from "./icons";
 import { roleArt } from "./roleArt";
 import { spaceTarget } from "./spaceTarget";
 import { armAdvanceGuard, claimAdvance } from "./tapGuard";
+import { Village3D } from "./Village3D";
+import { tableSfx, type MovementSoundSource, type TableSoundEvent } from "./tableSfx";
+import type { WolfKind } from "./characters3d";
+import type { ChatPair } from "./villageSocial";
 
 type Pt = { x: number; y: number };
 type Save = (next: GameState) => void;
@@ -106,6 +113,18 @@ const ROOF_COLORS = ["#8a4a32", "#7c3f2e", "#96603a", "#6e4a3a", "#855038", "#75
 const CLOAK_COLORS = ["#7a4a8c", "#3f6d8e", "#8c4a4a", "#4a7a52", "#b07a35", "#54608c", "#8c6a3f", "#6d8c3f", "#9c5468", "#3f8c84"];
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+/** Prénom tel qu'il tient sur une étiquette de maison en très grande
+ *  partie : au-delà de 36 joueurs, les places du haut et du bas de
+ *  l'ellipse sont trop serrées pour un prénom long entier — on garde
+ *  le début ET la fin (« Joueur01…long-01 »), qui distinguent les
+ *  prénoms à préfixe commun, là où une troncature simple les rendait
+ *  identiques. Le prénom complet reste dans le libellé accessible de
+ *  la maison, la liste du vote et l'écran du narrateur. */
+function houseLabelName(name: string, count: number): string {
+  if (count <= 36 || name.length <= 19) return name;
+  return `${name.slice(0, 9)}…${name.slice(-7)}`;
+}
 const lerpPt = (a: Pt, b: Pt, t: number): Pt => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
 
 /** Deterministic pseudo-random in [0,1) from a seed — decor never jumps. */
@@ -393,20 +412,39 @@ function markersOf(game: GameState, stepKey: string | null): { playerId: string;
 
 /** A little storybook villager: hooded cloak with folds and a gold-trimmed
  *  hem, scarf, rosy cheeks and a lantern when awake at night. Hair, skin
- *  and scarf vary per player so neighbours never look like clones. In wolf
- *  form: layered fur, chest ruff, paws, tail and glowing amber eyes. */
+ *  and scarf vary per player so neighbours never look like clones. In
+ *  werewolf form: biped, mane, muzzle and fangs, long clawed arms, tail
+ *  and glowing eyes — coat and build depend on which wolf he is, exactly
+ *  as on the 3D table. */
 const HAIR_COLORS = ["#4a3220", "#2e2018", "#8a5a2e", "#c9a24b", "#6e3b28", "#3a3a44", "#a86a3a", "#5c4632"];
 const SKIN_TONES = ["#f0cda6", "#e8c39a", "#d9a878", "#c68e5e", "#f4d8b8", "#b57e52"];
 const SCARF_COLORS = ["#c9a24b", "#a83226", "#ece1c6", "#3f8c84", "#9c5468", "#e3c169", "#54608c", "#b07a35"];
 
+/** Pelages des quatre loups-garous, mêmes couleurs qu'en 3D
+    (WOLF_KINDS dans characters3d.ts) ; sx/sy = carrure dans la
+    figurine, l'Infect gris étant le plus grand. */
+const WOLF_FIGURES: Record<
+  WolfKind,
+  { fur: string; dark: string; light: string; eye: string; sx: number; sy: number }
+> = {
+  loup_garou: { fur: "#7a5a3c", dark: "#4d3826", light: "#c2a37c", eye: "#ffb84d", sx: 1.05, sy: 1 },
+  grand_mechant_loup: { fur: "#2e3038", dark: "#1b1c23", light: "#5d6270", eye: "#ff5040", sx: 1.14, sy: 1.07 },
+  infect_pere_des_loups: { fur: "#9aa1ab", dark: "#666e79", light: "#dde2e8", eye: "#ffd34d", sx: 1.22, sy: 1.12 },
+  loup_blanc: { fur: "#eef0ea", dark: "#c3c9d2", light: "#ffffff", eye: "#8fd4ff", sx: 0.98, sy: 1.02 },
+};
+
 function TokenFigure({
   color,
   wolf,
+  wolfKind = null,
+  ghost = false,
   lantern,
   variant = 0,
 }: {
   color: string;
   wolf: boolean;
+  wolfKind?: WolfKind | null;
+  ghost?: boolean;
   lantern: boolean;
   variant?: number;
 }) {
@@ -415,54 +453,98 @@ function TokenFigure({
   const skin = SKIN_TONES[variant % SKIN_TONES.length] ?? "#e8c39a";
   const scarf = SCARF_COLORS[(variant * 3 + 1) % SCARF_COLORS.length] ?? "#c9a24b";
   const hairStyle = variant % 3;
+  if (ghost) {
+    // Le fantôme du village vectoriel : drap translucide bleu pâle,
+    // ourlet ondulé, yeux sombres — le même pour tous les morts.
+    return (
+      <svg viewBox="0 0 64 64" className="h-full w-full drop-shadow-[0_0_10px_rgba(160,190,255,0.65)]" aria-hidden>
+        <defs>
+          <linearGradient id={`ghost${uid}`} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="rgba(240,246,255,0.92)" />
+            <stop offset="60%" stopColor="rgba(205,222,252,0.78)" />
+            <stop offset="100%" stopColor="rgba(170,196,240,0.55)" />
+          </linearGradient>
+        </defs>
+        <ellipse cx="32" cy="58" rx="11" ry="3.2" fill="rgba(42,58,94,0.30)" />
+        {/* petits bras relevés */}
+        <path d="M17 34 Q9 32 8 25 Q14 24 18.5 29 Z" fill={`url(#ghost${uid})`} />
+        <path d="M47 34 Q55 32 56 25 Q50 24 45.5 29 Z" fill={`url(#ghost${uid})`} />
+        {/* drap à ourlet ondulé, sans pieds */}
+        <path
+          d="M32 5 Q47 5 47.5 22 Q47.8 38 46 52 L41 46.5 L36.5 53 L32 47 L27.5 53 L23 46.5 L18 52 Q16.2 38 16.5 22 Q17 5 32 5 Z"
+          fill={`url(#ghost${uid})`}
+        />
+        <path d="M22 16 Q24 9 32 8.5" fill="none" stroke="rgba(255,255,255,0.75)" strokeWidth="2.2" strokeLinecap="round" />
+        <ellipse cx="26" cy="24" rx="2.5" ry="3.6" fill="#26304d" opacity="0.88" />
+        <ellipse cx="38" cy="24" rx="2.5" ry="3.6" fill="#26304d" opacity="0.88" />
+        <ellipse cx="32" cy="33" rx="2.3" ry="3.1" fill="#26304d" opacity="0.82" />
+        <ellipse cx="21.5" cy="31" rx="3" ry="1.9" fill="rgba(169,194,242,0.55)" />
+        <ellipse cx="42.5" cy="31" rx="3" ry="1.9" fill="rgba(169,194,242,0.55)" />
+      </svg>
+    );
+  }
   if (wolf) {
+    // Loup-garou bipède du village vectoriel, au pelage et à la
+    // taille de son rôle — les mêmes que sur la table 3D : brun
+    // pour le simple Loup-Garou, noir pour le Grand Méchant Loup,
+    // gris et plus grand pour l'Infect Père des Loups, blanc pour
+    // le Loup-Garou Blanc.
+    const figure = WOLF_FIGURES[wolfKind ?? "loup_garou"];
     return (
       <svg viewBox="0 0 64 64" className="h-full w-full drop-shadow-[0_4px_6px_rgba(0,0,0,0.55)]" aria-hidden>
         <defs>
           <linearGradient id={`fur${uid}`} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#5d6579" />
-            <stop offset="55%" stopColor="#454b5c" />
-            <stop offset="100%" stopColor="#323845" />
+            <stop offset="0%" stopColor={figure.fur} />
+            <stop offset="100%" stopColor={figure.dark} />
           </linearGradient>
           <radialGradient id={`eye${uid}`} cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stopColor="rgba(255,211,77,0.85)" />
-            <stop offset="100%" stopColor="rgba(255,211,77,0)" />
+            <stop offset="0%" stopColor={figure.eye} stopOpacity="0.85" />
+            <stop offset="100%" stopColor={figure.eye} stopOpacity="0" />
           </radialGradient>
         </defs>
-        <ellipse cx="32" cy="57" rx="16" ry="4.6" fill="rgba(0,0,0,0.38)" />
-        {/* queue touffue */}
-        <path d="M45 44 Q62 44 60 27 Q57 40 47 37 Q55 34 53 25 Q48 36 42 38 Z" fill="#39404f" />
-        <path d="M47 41 Q57 40 57 31 Q53 38 45 37 Z" fill="#525a6e" />
-        {/* corps et pattes */}
-        <ellipse cx="32" cy="43" rx="15.5" ry="13.5" fill={`url(#fur${uid})`} />
-        <ellipse cx="24" cy="54.5" rx="5" ry="3.4" fill="#39404f" />
-        <ellipse cx="40" cy="54.5" rx="5" ry="3.4" fill="#39404f" />
-        <path d="M21.5 53.5 v2.4 M25 53.8 v2.4 M37.5 53.8 v2.4 M41 53.5 v2.4" stroke="#232833" strokeWidth="1.1" strokeLinecap="round" />
-        {/* poitrail clair en zigzag */}
-        <path d="M21 35 L26 40 L29 36 L32 41 L35 36 L38 40 L43 35 L41 47 Q32 53 23 47 Z" fill="#79839a" opacity="0.9" />
-        <path d="M24 44 Q32 48 40 44" fill="none" stroke="rgba(0,0,0,0.22)" strokeWidth="1.4" strokeLinecap="round" />
-        {/* oreilles */}
-        <path d="M19.5 23 L14.5 5 L28 13.5 Z" fill="#39404f" />
-        <path d="M44.5 23 L49.5 5 L36 13.5 Z" fill="#39404f" />
-        <path d="M20.5 19.5 L17.8 10 L24.8 15 Z" fill="#8c5560" />
-        <path d="M43.5 19.5 L46.2 10 L39.2 15 Z" fill="#8c5560" />
-        {/* tête et joues en pointe */}
-        <path d="M19 22 Q15 30 19 34 L16.5 37 L22 37 Q25 43 32 43 Q39 43 42 37 L47.5 37 L45 34 Q49 30 45 22 Q40 12 32 12 Q24 12 19 22 Z" fill={`url(#fur${uid})`} />
-        <path d="M23 15 Q32 10.5 41 15" fill="none" stroke="rgba(255,255,255,0.20)" strokeWidth="2" strokeLinecap="round" />
-        {/* museau */}
-        <ellipse cx="32" cy="33" rx="7" ry="5.6" fill="#7d869c" />
-        <ellipse cx="32" cy="30.2" rx="2.9" ry="2.1" fill="#1d2029" />
-        <circle cx="31" cy="29.5" r="0.8" fill="rgba(255,255,255,0.65)" />
-        <path d="M32 32.2 v2 M32 34.2 Q29.5 36 27.2 35.2 M32 34.2 Q34.5 36 36.8 35.2" fill="none" stroke="#2c313f" strokeWidth="1.2" strokeLinecap="round" />
-        <path d="M26.8 35.6 L29 35.6 L27.9 39 Z M35 35.6 L37.2 35.6 L36.1 39 Z" fill="#f6efdc" />
-        {/* yeux ambrés brillants */}
-        <circle cx="25.8" cy="23" r="4.6" fill={`url(#eye${uid})`} />
-        <circle cx="38.2" cy="23" r="4.6" fill={`url(#eye${uid})`} />
-        <ellipse cx="25.8" cy="23" rx="2" ry="2.3" fill="#ffd34d" />
-        <ellipse cx="38.2" cy="23" rx="2" ry="2.3" fill="#ffd34d" />
-        <ellipse cx="25.8" cy="23" rx="0.75" ry="1.7" fill="#241a08" />
-        <ellipse cx="38.2" cy="23" rx="0.75" ry="1.7" fill="#241a08" />
-        <path d="M22.5 19.2 Q25.8 17.8 29 19.4 M35 19.4 Q38.2 17.8 41.5 19.2" fill="none" stroke="#2c313f" strokeWidth="1.6" strokeLinecap="round" />
+        <ellipse cx="32" cy="57.5" rx="15" ry="4.2" fill="rgba(0,0,0,0.38)" />
+        <g transform={`translate(32 57) scale(${figure.sx} ${figure.sy}) translate(-32 -57)`}>
+          {/* queue touffue derrière lui */}
+          <path d="M43 41 Q60 40 59 25 Q55 37 46 35 Q54 32 52 23 Q47 33 41 35 Z" fill={figure.dark} />
+          {/* jambes et pieds griffus */}
+          <path d="M23.5 39 L29.5 39 L28.5 52 L22.5 52 Z" fill={figure.dark} />
+          <path d="M34.5 39 L40.5 39 L41.5 52 L35.5 52 Z" fill={figure.dark} />
+          <ellipse cx="25" cy="54.5" rx="5.2" ry="3.1" fill={figure.dark} />
+          <ellipse cx="39" cy="54.5" rx="5.2" ry="3.1" fill={figure.dark} />
+          <path d="M21.5 55.5 l-1.6 2 M25 56 l-0.6 2.2 M28.5 55.5 l0.6 2 M35.5 55.5 l-0.6 2 M39 56 l0.6 2.2 M42.5 55.5 l1.6 2" stroke="#e8e0cc" strokeWidth="1.2" strokeLinecap="round" fill="none" />
+          {/* bras longs, pattes et griffes */}
+          <path d="M21 24 Q12.5 29 13 43 L18.5 44 Q19 33 24 28 Z" fill={`url(#fur${uid})`} />
+          <path d="M43 24 Q51.5 29 51 43 L45.5 44 Q45 33 40 28 Z" fill={`url(#fur${uid})`} />
+          <ellipse cx="15.5" cy="45.5" rx="3.6" ry="3.2" fill={figure.dark} />
+          <ellipse cx="48.5" cy="45.5" rx="3.6" ry="3.2" fill={figure.dark} />
+          <path d="M12.8 47.5 l-1.4 3.4 M15.5 48.2 l-0.3 3.8 M18.2 47.5 l1 3.4 M45.8 47.5 l-1 3.4 M48.5 48.2 l0.3 3.8 M51.2 47.5 l1.4 3.4" stroke="#e8e0cc" strokeWidth="1.3" strokeLinecap="round" fill="none" />
+          {/* torse large et poitrail clair en zigzag */}
+          <path d="M19.5 24 Q32 17.5 44.5 24 L42.5 41 Q32 45.5 21.5 41 Z" fill={`url(#fur${uid})`} />
+          <path d="M25 25 L29 30 L32 26 L35 30 L39 25 L37.5 38 Q32 41 26.5 38 Z" fill={figure.light} opacity="0.92" />
+          {/* pagne déchiré */}
+          <path d="M21.5 39.5 L42.5 39.5 L44.5 47 L38 44.2 L32 48.2 L26 44.2 L19.5 47 Z" fill="#4a3423" />
+          {/* oreilles dressées */}
+          <path d="M21.5 16.5 L17 7 L28.5 12 Z" fill={figure.dark} />
+          <path d="M42.5 16.5 L47 7 L35.5 12 Z" fill={figure.dark} />
+          <path d="M22 14.5 L19.8 9.8 L25.8 12.6 Z" fill={figure.light} opacity="0.75" />
+          <path d="M42 14.5 L44.2 9.8 L38.2 12.6 Z" fill={figure.light} opacity="0.75" />
+          {/* tête et joues en pointe */}
+          <path d="M20 18 Q32 11 44 18 L46.5 27 L42 26 L44.5 32.5 L38 31 Q32 36.5 26 31 L19.5 32.5 L22 26 L17.5 27 Z" fill={`url(#fur${uid})`} />
+          {/* museau, truffe et crocs */}
+          <ellipse cx="32" cy="29.5" rx="7" ry="5.4" fill={figure.light} />
+          <ellipse cx="32" cy="26.6" rx="2.9" ry="2.1" fill="#1d2029" />
+          <circle cx="31" cy="25.9" r="0.8" fill="rgba(255,255,255,0.65)" />
+          <path d="M32 28.6 v1.8 M32 30.4 Q29.5 32.2 27.2 31.4 M32 30.4 Q34.5 32.2 36.8 31.4" fill="none" stroke="rgba(20,18,24,0.55)" strokeWidth="1.2" strokeLinecap="round" />
+          <path d="M26.6 32 L29 32 L27.8 35.8 Z M35 32 L37.4 32 L36.2 35.8 Z" fill="#f6efdc" />
+          {/* yeux luisants, arcades froncées */}
+          <circle cx="25.8" cy="21" r="4.6" fill={`url(#eye${uid})`} />
+          <circle cx="38.2" cy="21" r="4.6" fill={`url(#eye${uid})`} />
+          <ellipse cx="25.8" cy="21" rx="1.9" ry="2.2" fill={figure.eye} />
+          <ellipse cx="38.2" cy="21" rx="1.9" ry="2.2" fill={figure.eye} />
+          <ellipse cx="25.8" cy="21" rx="0.7" ry="1.6" fill="#241a08" />
+          <ellipse cx="38.2" cy="21" rx="0.7" ry="1.6" fill="#241a08" />
+          <path d="M22.3 17.2 Q25.8 15.8 29.2 17.6 M34.8 17.6 Q38.2 15.8 41.7 17.2" fill="none" stroke={figure.dark} strokeWidth="1.7" strokeLinecap="round" />
+        </g>
       </svg>
     );
   }
@@ -749,6 +831,43 @@ const LAMP_SPOTS: Pt[] = [
   { x: 0.645, y: 0.57 },
 ];
 
+/** Les objets de la place, en coordonnées d'écran : puits, étals,
+ *  réverbères. Une destination de balade qui tomberait dedans est
+ *  repoussée au bord — les villageois se tiennent à côté des objets,
+ *  jamais dedans (en 3D, l'itinéraire contourne en plus chaque
+ *  objet du village, maisons et arbres compris). */
+const PLAZA_OBJECTS: { pt: Pt; rx: number; ry: number }[] = [
+  { pt: CENTER, rx: 0.052, ry: 0.044 },
+  { pt: { x: 0.33, y: 0.33 }, rx: 0.048, ry: 0.038 },
+  { pt: { x: 0.672, y: 0.318 }, rx: 0.048, ry: 0.038 },
+  { pt: { x: 0.318, y: 0.548 }, rx: 0.048, ry: 0.038 },
+  { pt: { x: 0.684, y: 0.556 }, rx: 0.048, ry: 0.038 },
+  ...LAMP_SPOTS.map((pt) => ({ pt, rx: 0.02, ry: 0.018 })),
+];
+
+function avoidPlazaObjects(pt: Pt): Pt {
+  let { x, y } = pt;
+  for (let pass = 0; pass < 3; pass++) {
+    let moved = false;
+    for (const object of PLAZA_OBJECTS) {
+      const dx = (x - object.pt.x) / object.rx;
+      const dy = (y - object.pt.y) / object.ry;
+      const d = Math.hypot(dx, dy);
+      if (d >= 1) continue;
+      if (d < 0.0001) {
+        x = object.pt.x + object.rx;
+        y = object.pt.y;
+      } else {
+        x = object.pt.x + (dx / d) * object.rx;
+        y = object.pt.y + (dy / d) * object.ry;
+      }
+      moved = true;
+    }
+    if (!moved) break;
+  }
+  return { x: clamp(x, 0.06, 0.94), y: clamp(y, 0.08, 0.9) };
+}
+
 function MarkerBadge({ kind }: { kind: MarkerKind }) {
   const common = "flex h-full w-full items-center justify-center rounded-full border shadow-[0_6px_16px_rgba(0,0,0,0.6)]";
   switch (kind) {
@@ -807,7 +926,7 @@ function SeerCard({ game, target }: { game: GameState; target: Player }) {
         perspective: "900px",
       }}
       role="img"
-      aria-label={`La carte de ${target.name} se retourne : ${role.name}`}
+      aria-label={`La carte de ${target.name} se retourne : ${role.name}`}
     >
       <div className="relative h-full w-full">
         {/* dos de la carte */}
@@ -820,7 +939,7 @@ function SeerCard({ game, target }: { game: GameState; target: Player }) {
         </div>
         {/* face : le rôle */}
         <div className="seer-card-front absolute inset-0 overflow-hidden rounded-[10px] border-2 border-[#e3c169] bg-[#141126] shadow-[0_18px_40px_rgba(0,0,0,0.8)]">
-          {art && <img draggable={false} src={art} alt="" decoding="async" className="absolute inset-0 h-full w-full object-cover" />}
+          {art && <SafeImage src={art} alt="" className="absolute inset-0 h-full w-full object-cover" />}
           <div aria-hidden className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/92 via-black/72 to-transparent px-2 pb-2 pt-7 text-center">
             <p className="font-display text-[clamp(13px,2.2vmin,19px)] leading-tight text-[#f5edd6]">{target.name}</p>
             <p className="font-sc text-[clamp(10px,1.7vmin,14px)] uppercase tracking-wide text-[#ffe9ad]">est {role.name}</p>
@@ -849,10 +968,10 @@ function CrowCard({ game, target }: { game: GameState; target: Player }) {
         transform: "translate(-50%, -50%) rotate(-5deg)",
       }}
       role="img"
-      aria-label={`La carte du Corbeau est posée devant la maison de ${target.name} : il part avec deux voix de plus contre lui au vote`}
+      aria-label={`La carte du Corbeau est posée devant la maison de ${target.name} : il part avec deux voix de plus contre lui au vote`}
     >
       <div className="rise-in relative h-full w-full overflow-hidden rounded-[8px] border-2 border-[#9a86d6] bg-[#241a45] shadow-[0_14px_32px_rgba(0,0,0,0.75)]">
-        {art && <img draggable={false} src={art} alt="" decoding="async" className="absolute inset-0 h-full w-full object-cover" />}
+        {art && <SafeImage src={art} alt="" className="absolute inset-0 h-full w-full object-cover" />}
         <div aria-hidden className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/92 via-black/70 to-transparent px-1 pb-1.5 pt-5 text-center">
           <p className="font-sc text-[clamp(9px,1.5vmin,13px)] uppercase tracking-wide text-[#e9e1ff]">+2 voix</p>
         </div>
@@ -873,7 +992,7 @@ function BearGrowl() {
       className="pointer-events-none absolute z-40 -translate-x-1/2 -translate-y-1/2"
       style={{ left: "50%", top: "64%" }}
       role="status"
-      aria-label="L'ours du Montreur d'Ours grogne : un Loup-Garou est parmi ses voisins"
+      aria-label="L’ours du Montreur d’Ours grogne : un Loup-Garou est parmi ses voisins"
     >
       <div className="rise-in flex items-center gap-2.5 rounded-full border-2 border-[#e3c169]/80 bg-black/78 px-5 py-2.5 shadow-[0_16px_40px_rgba(0,0,0,0.7)] backdrop-blur-[3px]">
         <PawPrint aria-hidden className="h-[clamp(20px,3.4vmin,32px)] w-[clamp(20px,3.4vmin,32px)] text-[#ffe9ad]" />
@@ -911,10 +1030,10 @@ export function TablePlacementOverlay({
       ref={dialogRef}
       tabIndex={-1}
       onContextMenu={preventPublicContextMenu}
-      className="public-surface fixed inset-0 z-[70] bg-[#24401f]"
+      className="public-surface no-print-portal fixed inset-0 z-[70] bg-[#24401f]"
       role="dialog"
       aria-modal="true"
-      aria-label="Placer les joueurs : touche une maison du village pour la sélectionner, puis glisse-la à sa place"
+      aria-label="Placer les joueurs : touche une maison du village pour la sélectionner, puis glisse-la à sa place"
     >
       <TableProjection game={game} save={save} initialPlacing onPlacingDone={onClose} publicScreen={false} />
     </div>,
@@ -947,7 +1066,7 @@ function CentreRoleCard({
       className="group relative block w-[clamp(96px,17vmin,168px)] shrink-0 overflow-hidden rounded-[12px] border-2 border-[#e3c169] bg-[#141126] text-center shadow-[0_20px_44px_rgba(0,0,0,0.8)] transition enabled:hover:scale-[1.04] enabled:active:scale-[0.98] disabled:opacity-45 focus:outline-none focus:ring-4 focus:ring-[var(--accent)]"
       style={{ aspectRatio: "3 / 4.15" }}
     >
-      {art && <img draggable={false} src={art} alt="" decoding="async" className="absolute inset-0 h-full w-full object-cover" />}
+      {art && <SafeImage src={art} alt="" className="absolute inset-0 h-full w-full object-cover" />}
       <span aria-hidden className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/94 via-black/72 to-transparent px-2 pb-2.5 pt-8">
         <span className="font-display block text-[clamp(0.95rem,2.4vmin,1.35rem)] leading-tight text-[#f5edd6]">
           {role?.name ?? roleId}
@@ -1002,11 +1121,49 @@ function dawnFromTableNight(game: GameState): GameState {
   return recorded ? dawn : { ...dawn, announcement: null };
 }
 
-function advanceTableBeat(game: GameState): GameState | null {
+export function advanceTableBeat(game: GameState): GameState | null {
   // Le rôle de l'éliminé du vote est affiché : ce « Suivant » le masque,
   // et seulement lui — l'enchaînement déjà enregistré (nuit suivante,
   // tir du Chasseur, succession, second vote, verdict) attend derrière.
-  if (game.voteReveal) return { ...game, voteReveal: null };
+  // L'annonce de révélation restée derrière la plaque part avec elle,
+  // sinon elle réapparaissait aussitôt sur le tir ou la succession.
+  // Le verdict, lui, reste : son titre n'est pas celui d'une révélation.
+  if (game.voteReveal) {
+    return {
+      ...game,
+      voteReveal: null,
+      announcement: isRevealAnnouncement(game) ? null : game.announcement,
+    };
+  }
+  // Révélation arrivée d'une autre surface ou d'un autre mode
+  // (projection classique basculée en table, tir du Chasseur noté sur
+  // le téléphone) : ce « Suivant » la masque d'abord, au lieu de
+  // franchir en silence le tir, la succession ou le second vote
+  // qu'elle recouvre, ou de faire sortir le premier rôle de la nuit
+  // avant que le village ait lu la révélation. Aux débats, en
+  // revanche, « Suivant » garde son sens : passer au vote, annonce
+  // comprise.
+  if (
+    isRevealAnnouncement(game) &&
+    (game.phase === "night" ||
+      game.phase === "hunter_shot" ||
+      game.phase === "mayor_succession" ||
+      game.phase === "day_vote")
+  ) {
+    return { ...game, announcement: null };
+  }
+  // Même protection pour l'annonce d'aube restée affichée sur le tir
+  // du Chasseur ou la succession du Maire : sa plaque recouvre les
+  // maisons du haut du village, et le premier « Suivant » doit la
+  // masquer pour dégager les maisons — pas franchir le tir ou la
+  // succession en physique avant même qu'on ait pu toucher une cible.
+  // Le franchissement physique reste possible au « Suivant » suivant.
+  if (
+    game.announcement &&
+    (game.phase === "hunter_shot" || game.phase === "mayor_succession")
+  ) {
+    return { ...game, announcement: null };
+  }
   switch (game.phase) {
     case "mayor_election": {
       const mayor = game.players.find((p) => p.id === game.mayorId);
@@ -1069,7 +1226,7 @@ function advanceTableBeat(game: GameState): GameState | null {
           pendingHunterIds: remaining,
           pendingHunterId: remaining[0] ?? null,
           announcement: null,
-          journal: journal(game, "Tir du Chasseur géré en physique (cible non enregistrée dans l'application)."),
+          journal: journal(game, "Tir du Chasseur géré en physique (cible non enregistrée dans l’application)."),
         },
         game.chainFrom === "vote" ? "night" : "debate",
       );
@@ -1089,19 +1246,38 @@ function advanceTableBeat(game: GameState): GameState | null {
         ...game,
         phase: "day_vote",
         scene: "vote",
-        sceneText: "Le village passe au vote. Qui sera condamné ?",
+        sceneText: "Le village passe au vote. Qui sera condamné ?",
         announcement: null,
       };
-    case "day_vote":
+    case "day_vote": {
+      // Vote franchi en physique alors qu'une succession attendait
+      // derrière (Idiot gracié qui était Maire, second vote du Juge
+      // Bègue franchi sans élimination) : la succession a lieu avant
+      // la nuit, elle ne doit pas dormir jusqu'à l'aube suivante.
+      if (game.pendingMayorDeath) {
+        return {
+          ...game,
+          phase: "mayor_succession",
+          chainFrom: "vote",
+          secondVotePending: false,
+          boucDesignationPending: false,
+          announcement: null,
+          voteReveal: null,
+          scene: "dawn",
+          sceneText: "Le Maire désigne son successeur…",
+          journal: journal(game, "Vote du village géré en physique (élimination non enregistrée dans l’application)."),
+        };
+      }
       return startNight(
         {
           ...game,
           secondVotePending: false,
           boucDesignationPending: false,
-          journal: journal(game, "Vote du village géré en physique (élimination non enregistrée dans l'application)."),
+          journal: journal(game, "Vote du village géré en physique (élimination non enregistrée dans l’application)."),
         },
         game.round + 1,
       );
+    }
     default:
       return null;
   }
@@ -1141,7 +1317,7 @@ function eligibleServante(game: GameState, targetId: string): Player | null {
  * « X était … », ni portrait du mort, ni ligne de l'Ancien tombé qui le
  * dévoilerait ; les morts en chaîne, elles, restent annoncées.
  */
-function tableVoteElimination(
+export function tableVoteElimination(
   game: GameState,
   targetId: string,
   servanteSwap = false,
@@ -1161,12 +1337,17 @@ function tableVoteElimination(
     `Le village condamne ${target.name} (${roleOf(target)?.name ?? "rôle inconnu"}) au vote, sélectionné sur la table.`,
     swapApplied,
   );
+  // Le moteur a déjà composé la page de révélation (la même que pour
+  // un vote prononcé sur le téléphone ou la projection classique) :
+  // on la garde telle quelle. Le repli ci-dessous ne sert plus qu'en
+  // sécurité, si un ancien état arrivait sans elle.
+  if (next.voteReveal) return next;
   const lines: string[] = [];
   if (idiotGrace) {
-    lines.push("Il retourne sa carte : il est gracié, mais il ne votera plus.");
+    lines.push("Il retourne sa carte : il est gracié, mais il ne votera plus.");
   } else {
     if (swapApplied) {
-      lines.push("La carte du mort n'est pas révélée — elle endosse son rôle en secret.");
+      lines.push("La carte du mort n’est pas révélée — elle endosse son rôle en secret.");
     }
     // Les suites de l'élimination : l'amoureux mort de chagrin, et les
     // pouvoirs du village perdus avec l'Ancien — cette dernière ligne
@@ -1179,12 +1360,12 @@ function tableVoteElimination(
         const role = roleOf(p);
         lines.push(
           reveal && role
-            ? `${p.name} meurt de chagrin. C'était : ${role.name}.`
+            ? `${p.name} meurt de chagrin. C’était : ${role.name}.`
             : `${p.name} meurt de chagrin.`,
         );
       });
     if (!swapApplied && playerHasRolePower(game, target, "ancien") && reveal) {
-      lines.push("L'Ancien est tombé : tous les villageois perdent leurs pouvoirs.");
+      lines.push("L’Ancien est tombé : tous les villageois perdent leurs pouvoirs.");
     }
   }
   return {
@@ -1199,6 +1380,383 @@ function tableVoteElimination(
       round: game.round,
     },
   };
+}
+
+/* ------------------------------------------------------------ sons
+ * Chaque événement de la partie a son son sur la table (voir
+ * tableSfx.ts) : ambiances jour/nuit en fondu, signature de chaque
+ * rôle de nuit, aube, vote, victoires… On écoute les transitions
+ * d'état plutôt que les touchers : une désignation notée sur le
+ * téléphone du narrateur ou la projection classique sonne donc aussi
+ * sur la table, et le premier rendu (montage, rechargement,
+ * reconnexion) reste silencieux — on ne rejoue jamais l'événement
+ * en cours. Les pas, eux, suivent la marche réelle des personnages
+ * (voir footsteps.ts) : balade du jour, sortie et retour des rôles,
+ * loups plus lourds, silence quand ils s'arrêtent ou discutent.
+ *
+ * Secret : les sons sont audibles par tout le village, yeux fermés.
+ * Aucun son ne distingue une issue secrète — potion de vie ou de mort,
+ * verdict du Renard, camp du Chien-Loup, infection ou non, échange du
+ * Voleur, bascule de l'Enfant Sauvage : silence, ou son neutre
+ * identique dans les deux cas. Seuls le moment du tour, déjà annoncé
+ * par le narrateur, et les événements publics ont une signature.
+ * Exception demandée par Hugo : un loup seul a le bruit d'un seul loup,
+ * plusieurs loups sortis celui de la meute — on passe donc aux sons de
+ * loups le nombre de loups-garous effectivement dehors (wolvesOut),
+ * Comédien emprunteur compris quand il sort sous forme de loup. */
+
+interface SoundSnapshot {
+  phase: GameState["phase"];
+  beat: string;
+  stepKey: string | null;
+  /** Loups-garous effectivement dehors au tour en cours (forme de loup) :
+   *  un seul doit sonner comme un seul loup, plusieurs comme la meute. */
+  wolvesOut: number;
+  /** Loups de meute encore en vie (victoire des loups : un seul survivant
+   *  hurle seul, plusieurs hurlent en meute). */
+  packAlive: number;
+  voteRevealKey: string | null;
+  announcementKey: string | null;
+  winner: string | null;
+  mayorId: string | null;
+  secondVotePending: boolean;
+  boucPending: boolean;
+  seer: string | null;
+  wolfVictim: string | null;
+  gmlVictim: string | null;
+  whiteVictim: string | null;
+  guard: string | null;
+  crow: string | null;
+  spirite: string | null;
+  fox: string | null;
+  enfantModele: string | null;
+  loversKey: string;
+  charmedTonight: number;
+  chagrinKey: string;
+  doubleVoteId: string | null;
+  noVoteKey: string;
+}
+
+function soundSnapshot(game: GameState): SoundSnapshot {
+  const reveal = game.voteReveal;
+  const awakeInfo =
+    !reveal && game.phase === "night" && !isEmptyNightBeat(game) && !isVanishedStep(game)
+      ? awakeOf(game)
+      : null;
+  const stepKey = awakeInfo?.stepKey ?? null;
+  const beat = reveal
+    ? "reveal"
+    : game.phase === "night"
+      ? isAllHomeBeat(game)
+        ? "all-home"
+        : isPersonneDehorsBeat(game)
+          ? "personne-dehors"
+          : `step:${stepKey ?? game.nightStepKey ?? ""}`
+      : game.phase;
+  return {
+    phase: game.phase,
+    beat,
+    stepKey,
+    wolvesOut: awakeInfo ? [...awakeInfo.awake.values()].filter(Boolean).length : 0,
+    packAlive: game.players.filter((p) => p.alive && isPackWolf(p.roleId)).length,
+    voteRevealKey: reveal ? `${reveal.round}|${reveal.playerId}|${reveal.title}` : null,
+    announcementKey: game.announcement
+      ? `${game.announcement.title}|${game.announcement.lines.join("~")}`
+      : null,
+    winner: !reveal && game.phase === "game_over" ? game.winner : null,
+    mayorId: game.mayorId,
+    secondVotePending: game.secondVotePending,
+    boucPending: game.boucDesignationPending,
+    seer: game.night.seerTargetId,
+    wolfVictim: game.night.wolfVictimId,
+    gmlVictim: game.night.gmlVictimId,
+    whiteVictim: game.night.whiteWolfVictimId,
+    guard: game.night.guardTargetId,
+    crow: game.crowTargetId,
+    spirite: game.night.spiriteId,
+    fox: game.night.foxTargetId,
+    enfantModele: game.enfantModeleId,
+    loversKey: game.players
+      .filter((p) => p.loverId)
+      .map((p) => p.id)
+      .sort()
+      .join(","),
+    charmedTonight: game.night.charmedTonightIds.length,
+    chagrinKey: game.players
+      .filter((p) => !p.alive && (p.deathCause ?? "").includes("chagrin"))
+      .map((p) => p.id)
+      .sort()
+      .join(","),
+    doubleVoteId: game.doubleVoteId,
+    noVoteKey: [...game.noVoteIds].sort().join(","),
+  };
+}
+
+const WAKE_SOUND: Record<string, TableSoundEvent> = {
+  voleur: "voleur-wake",
+  voleur_emprunt: "voleur-wake",
+  comedien: "comedien-wake",
+  cupidon: "cupidon-wake",
+  voyante: "voyante-wake",
+  renard: "renard-wake",
+  amoureux: "amoureux-wake",
+  juge_begue: "juge-wake",
+  deux_soeurs: "soeurs-freres-wake",
+  trois_freres: "soeurs-freres-wake",
+  enfant_sauvage: "enfant-wake",
+  corbeau: "corbeau-wake",
+  pyromane: "pyromane-wake",
+  salvateur: "salvateur-wake",
+  chien_loup: "chien-loup-wake",
+  chien_loup_emprunt: "chien-loup-wake",
+  loups: "loups-wake",
+  loup_blanc: "loup-blanc-wake",
+  infect: "infect-wake",
+  gml: "gml-wake",
+  sorciere: "sorciere-wake",
+  gitane: "gitane-wake",
+  flute: "flute-wake",
+  charmes: "charmes-wake",
+};
+
+const VICTORY_SOUND: Record<string, TableSoundEvent> = {
+  village: "victory-village",
+  loups: "victory-loups",
+  loup_blanc: "victory-loup-blanc",
+  amoureux: "victory-amoureux",
+  ange: "victory-ange",
+  joueur_de_flute: "victory-flute",
+  sectaire: "victory-sectaire",
+  aucun: "victory-aucun",
+};
+
+function useTableSounds(game: GameState | null, publicScreen: boolean, chatCount: number): void {
+  const prevRef = useRef<SoundSnapshot | null>(null);
+  const timersRef = useRef<number[]>([]);
+  const lastDiscussionRef = useRef(0);
+
+  const later = (event: TableSoundEvent, delayMs: number, wolves?: number) => {
+    const t = window.setTimeout(() => tableSfx.play(event, { wolves }), delayMs);
+    timersRef.current.push(t);
+  };
+
+  // L'audio ne naît qu'au premier geste (règle des navigateurs) : le
+  // premier toucher ou la première touche sur la table débloque tout,
+  // l'ambiance du moment démarre alors. Sur le téléphone du narrateur
+  // (placement), la table reste muette.
+  useEffect(() => {
+    if (!publicScreen) return;
+    const unlock = () => tableSfx.unlock();
+    window.addEventListener("pointerdown", unlock);
+    window.addEventListener("keydown", unlock);
+    return () => {
+      window.removeEventListener("pointerdown", unlock);
+      window.removeEventListener("keydown", unlock);
+    };
+  }, [publicScreen]);
+
+  useEffect(
+    () => () => {
+      timersRef.current.forEach((t) => window.clearTimeout(t));
+      timersRef.current = [];
+      tableSfx.suspend();
+    },
+    [],
+  );
+
+  // Discussions du jour : un murmure de 2 secondes quand une paire se
+  // met à discuter, jamais en rafale si les discussions s'enchaînent.
+  useEffect(() => {
+    if (!publicScreen || chatCount === 0) return;
+    const now = performance.now();
+    if (now - lastDiscussionRef.current < 7000) return;
+    lastDiscussionRef.current = now;
+    tableSfx.play("discussion");
+  }, [chatCount, publicScreen]);
+
+  useEffect(() => {
+    if (!game) {
+      tableSfx.setScene(publicScreen ? "night" : "off");
+      return;
+    }
+    const lighting = lightingOf(game);
+    const ghosts = lighting !== "night" && game.players.some((p) => !p.alive);
+    tableSfx.setScene(publicScreen ? lighting : "off", ghosts);
+    if (!publicScreen) {
+      prevRef.current = soundSnapshot(game);
+      return;
+    }
+    const snap = soundSnapshot(game);
+    const prev = prevRef.current;
+    prevRef.current = snap;
+    // Premier rendu : référence silencieuse, on ne rejoue rien.
+    if (!prev) return;
+
+    const play = (event: TableSoundEvent, wolves?: number) => tableSfx.play(event, { wolves });
+    const chagrinNew =
+      snap.chagrinKey !== prev.chagrinKey &&
+      snap.chagrinKey.split(",").some((id) => id && !prev.chagrinKey.split(",").includes(id));
+
+    // Révélation du vote : le verdict sonne à son apparition, même si
+    // la phase derrière (nuit, Chasseur, fin de partie) a déjà avancé ;
+    // elle sonnera quand la révélation sera masquée.
+    if (snap.voteRevealKey && snap.voteRevealKey !== prev.voteRevealKey) {
+      const reveal = game.voteReveal;
+      if (reveal?.servanteSwap) play("servante-swap");
+      else if (reveal?.roleId === "idiot" || reveal?.lines.some((l) => l.includes("gracié")))
+        play("idiot-pardon");
+      else play("vote-reveal");
+      if (chagrinNew) later("lover-death", 1600);
+      return;
+    }
+    if (snap.beat === "reveal") return;
+
+    // Verdict de fin de partie, une fois la dernière révélation masquée.
+    // Victoire des loups : un seul loup de meute en vie hurle seul,
+    // plusieurs hurlent en meute ; le Loup Blanc gagne toujours seul.
+    if (snap.winner && snap.winner !== prev.winner) {
+      play(
+        VICTORY_SOUND[snap.winner] ?? "victory-aucun",
+        snap.winner === "loups" ? snap.packAlive : snap.winner === "loup_blanc" ? 1 : undefined,
+      );
+      if (chagrinNew) later("lover-death", 1800);
+      return;
+    }
+
+    // Le Chasseur a tiré : l'annonce porte le coup de feu.
+    if (
+      snap.announcementKey &&
+      snap.announcementKey !== prev.announcementKey &&
+      game.announcement?.title.includes("Chasseur")
+    ) {
+      play("hunter-shot");
+      if (chagrinNew) later("lover-death", 1500);
+      return;
+    }
+
+    // Changements de phase (y compris ceux qui attendaient derrière la
+    // révélation du vote : prev.phase est la phase d'alors).
+    if (snap.phase !== prev.phase || prev.beat === "reveal") {
+      switch (snap.phase) {
+        case "night":
+          if (snap.beat === "all-home" || prev.phase !== "night") {
+            play("nightfall");
+            // Le premier rôle appelé garde sa signature, sans porte :
+            // les portes ne grincent qu'à la tombée de la nuit et à
+            // l'aube. Un tour sans signature (Comédien passif) ne
+            // s'entend qu'à ses pas réels.
+            const wake = snap.stepKey ? WAKE_SOUND[snap.stepKey] : undefined;
+            if (wake) later(wake, 1100, snap.wolvesOut);
+          }
+          break;
+        case "dawn":
+          play(game.lastNightDeaths.length > 0 ? "dawn-deaths" : "dawn-peaceful");
+          if (bearGrowlPlayers(game).length > 0) later("bear-growl", 2300);
+          if (game.crowTargetId) later("crow-card", 3400);
+          if (chagrinNew) later("lover-death", 1900);
+          break;
+        case "day_debate":
+          if (prev.phase === "dawn" || prev.phase === "mayor_succession" || prev.phase === "hunter_shot")
+            play("debate");
+          break;
+        case "day_vote":
+          play("vote-start");
+          break;
+        case "hunter_shot":
+          play("hunter-wake");
+          break;
+        case "mayor_succession":
+          play("mayor-succession");
+          break;
+        case "mayor_election":
+          play("mayor-election");
+          break;
+        default:
+          break;
+      }
+    }
+
+    // Temps de la nuit : un rôle sort, ou tout le monde rentre.
+    // Le retour « personne dehors » n'a plus de son d'événement :
+    // pas de porte entre deux rôles, seuls les pas réels du retour
+    // pressé s'entendent. Un rôle qui sort garde sa signature ; un
+    // tour sans signature (Comédien passif) ne s'entend qu'à ses pas.
+    if (
+      snap.phase === "night" &&
+      snap.beat !== prev.beat &&
+      prev.phase === "night" &&
+      snap.stepKey &&
+      snap.beat.startsWith("step:")
+    ) {
+      const wake = WAKE_SOUND[snap.stepKey];
+      if (wake) play(wake, snap.wolvesOut);
+    }
+
+    // Désignations du tour en cours. Le son dit le moment, jamais la
+    // cible ni l'issue secrète (voir l'en-tête de ce bloc).
+    if (snap.stepKey && snap.stepKey === prev.stepKey) {
+      if (snap.stepKey === "voyante" && snap.seer && snap.seer !== prev.seer) play("voyante-reveal");
+      if (snap.stepKey === "loups" && snap.wolfVictim && !prev.wolfVictim)
+        play("loups-designate", snap.wolvesOut);
+      if (snap.stepKey === "gml" && snap.gmlVictim && !prev.gmlVictim)
+        play("gml-designate", snap.wolvesOut);
+      if (snap.stepKey === "loup_blanc" && snap.whiteVictim && !prev.whiteVictim)
+        play("loup-blanc-designate", snap.wolvesOut);
+      if (snap.stepKey === "salvateur" && snap.guard && snap.guard !== prev.guard)
+        play("salvateur-designate");
+      if (snap.stepKey === "corbeau" && snap.crow && snap.crow !== prev.crow) play("corbeau-designate");
+      if (snap.stepKey === "gitane" && snap.spirite && snap.spirite !== prev.spirite)
+        play("gitane-designate");
+      if (snap.stepKey === "renard" && snap.fox && snap.fox !== prev.fox) play("renard-designate");
+      if (snap.stepKey === "enfant_sauvage" && snap.enfantModele && snap.enfantModele !== prev.enfantModele)
+        play("enfant-designate");
+      if (snap.stepKey === "flute" && snap.charmedTonight > prev.charmedTonight) play("flute-designate");
+    }
+    if (snap.loversKey && snap.loversKey !== prev.loversKey && !prev.loversKey) play("cupidon-designate");
+
+    // Maire élu ou successeur désigné.
+    if (snap.mayorId && snap.mayorId !== prev.mayorId) {
+      if (snap.phase === "mayor_election" || prev.phase === "mayor_election" || prev.phase === "mayor_succession")
+        play("mayor-elected");
+    }
+
+    // Juge Bègue : le signe est public, le marteau sonne quand il le fait.
+    if (snap.secondVotePending && !prev.secondVotePending) play("juge-second-vote");
+
+    // Bouc Émissaire : bêlement quand sa désignation s'ouvre (après la
+    // révélation du vote), petit bêlement à chaque joueur désigné.
+    if (snap.boucPending && !prev.boucPending) play("bouc");
+    if (
+      snap.boucPending &&
+      ((snap.doubleVoteId && snap.doubleVoteId !== prev.doubleVoteId) ||
+        (snap.noVoteKey && snap.noVoteKey !== prev.noVoteKey))
+    )
+      play("bouc-designate");
+
+    // Mort de chagrin hors aube / vote / tir (déjà sonnés plus haut).
+    if (chagrinNew && snap.phase !== "dawn") play("lover-death");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [game, publicScreen]);
+}
+
+/** Le bouton son de la table, en bas à gauche (le haut à droite est
+ *  occupé par les boutons du cadre sur téléphone) : icône seule, sans
+ *  texte — les sons de la partie se coupent et se relancent d'un
+ *  toucher, le choix reste sur l'appareil du projecteur. */
+function TableSoundToggle({ on, onToggle }: { on: boolean; onToggle: () => void }) {
+  return (
+    <button
+      type="button"
+      data-no-click-sound=""
+      aria-pressed={on}
+      aria-label={on ? "Couper les sons de la table" : "Activer les sons de la table"}
+      title={on ? "Couper les sons de la table" : "Activer les sons de la table"}
+      onClick={onToggle}
+      className="absolute bottom-safe-offset-3 left-safe-offset-3 z-50 flex h-11 w-11 items-center justify-center rounded-full border border-[#ece1c6]/25 bg-black/60 text-[#ece1c6] backdrop-blur transition hover:bg-black/80 focus:outline-none focus:ring-4 focus:ring-[var(--accent)] tv:bottom-8 tv:left-12 tv:h-14 tv:w-14"
+    >
+      {on ? <Volume2 size={19} aria-hidden /> : <VolumeX size={19} aria-hidden />}
+    </button>
+  );
 }
 
 export function TableProjection({
@@ -1222,6 +1780,30 @@ export function TableProjection({
   // les joueurs » rend simplement les maisons touchables sur ce même
   // village. On touche une maison, elle se sélectionne, on la glisse.
   const [placing, setPlacing] = useState(initialPlacing);
+  // Village 3D stylisé façon peint ; si WebGL est absent ou perdu sur
+  // l'appareil du projecteur, l'ancien village vectoriel reprend la main
+  // sans que la partie s'interrompe.
+  const [use3d, setUse3d] = useState(true);
+  // Étiquettes des villageois éveillés : la scène 3D donne leur position
+  // écran à chaque image, on déplace le DOM directement, sans re-rendu.
+  const tokenLabelRefs = useRef(new Map<string, HTMLDivElement>());
+  // Discussions du jour entre villageois qui se croisent : la scène 3D
+  // signale les paires en train de discuter (bulles affichées 2 s),
+  // on ne re-rend qu'au début et à la fin de chaque discussion ; la
+  // position des bulles suit les têtes en DOM direct, comme les
+  // étiquettes.
+  const [chatPairs, setChatPairs] = useState<ChatPair[]>([]);
+  // Sons de la partie sur la table (voir useTableSounds) : activés par
+  // défaut, coupables d'un toucher en bas à gauche, choix mémorisé sur
+  // l'appareil. Le placement depuis le téléphone reste muet.
+  const [soundsOn, setSoundsOn] = useState(() => tableSfx.isEnabled());
+  useTableSounds(game, publicScreen, chatPairs.length);
+  const toggleSounds = () => {
+    const next = tableSfx.setEnabled(!soundsOn);
+    setSoundsOn(next);
+    if (next) tableSfx.play("ui-select");
+  };
+  const chatBubbleRefs = useRef(new Map<string, HTMLDivElement>());
   const [selectedHouseId, setSelectedHouseId] = useState<string | null>(null);
   // Places en cours de déplacement, avant que la sauvegarde ne revienne :
   // la maison suit le doigt sans attendre le serveur.
@@ -1231,6 +1813,21 @@ export function TableProjection({
   // gauche) : elle se retourne en douceur quand elle change de direction.
   const [facing, setFacing] = useState<Record<string, 1 | -1>>({});
   const prevTokenPosRef = useRef<Record<string, Pt>>({});
+  // Village vectoriel de secours : destinations des figurines, pour
+  // estimer leur vitesse de glissement et leur donner les mêmes pas
+  // ambiants qu'en 3D (voir l'effet plus bas).
+  const fallbackTokensRef = useRef<{
+    tokenVmin: number;
+    tokens: {
+      id: string;
+      pos: Pt;
+      visible: boolean;
+      wolf: boolean;
+      wolfKind: WolfKind | null;
+      ghost: boolean;
+      awake: boolean;
+    }[];
+  }>({ tokenVmin: 6.8, tokens: [] });
   // La question de la Servante Dévouée, ouverte en touchant le condamné
   // quand elle peut prendre sa place. État purement local, lié à cette
   // instance précise du vote (jour + journal + joueurs en vie) : si le
@@ -1344,19 +1941,25 @@ export function TableProjection({
   }, [game, draftLayout]);
 
   const lighting = game ? lightingOf(game) : "night";
-  const isDaytime = lighting !== "night";
+  // La révélation du vote tient l'écran même si la nuit suivante a
+  // commencé : les fantômes continuent d'y dériver.
+  const isDaytime = lighting !== "night" || Boolean(game?.voteReveal);
   const { awake, targetId, stepKey } = useMemo(
     () => (game ? awakeOf(game) : { awake: new Map<string, boolean>(), targetId: null, stepKey: null }),
     [game],
   );
   const markers = useMemo(() => (game ? markersOf(game, stepKey) : []), [game, stepKey]);
 
-  // Le jour, les villageois se baladent : à chaque battement, seule une
-  // partie d'entre eux choisit une nouvelle destination, proche de là où
-  // ils sont — ils dérivent autour de la place sans jamais tous changer
-  // de direction en même temps, et le jeton y glisse en douceur. La nuit,
-  // tout le monde rentre.
-  const aliveKey = game ? game.players.filter((p) => p.alive).map((p) => p.id).join(",") : "";
+  // Le jour, les villageois se baladent et les fantômes des morts
+  // dérivent avec eux : à chaque battement, seule une partie d'entre
+  // eux choisit une nouvelle destination, proche de là où ils sont —
+  // ils dérivent autour de la place sans jamais tous changer de
+  // direction en même temps, et le jeton y glisse en douceur (le
+  // fantôme plus lentement, voir characters3d.ts). La nuit, les
+  // vivants rentrent et les fantômes s'effacent.
+  const strollKey = game
+    ? game.players.map((p) => `${p.id}:${p.alive ? 1 : 0}`).join(",")
+    : "";
   useEffect(() => {
     if (!game || !isDaytime) return;
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
@@ -1368,19 +1971,17 @@ export function TableProjection({
       setWander((prev) => {
         const next = { ...prev };
         const firstStroll = Object.keys(prev).length === 0;
-        game.players
-          .filter((p) => p.alive)
-          .forEach((p, i) => {
+        game.players.forEach((p, i) => {
             const seat = renderSeatOf(game, p, game.players.findIndex((x) => x.id === p.id));
             const door = doorOf(seat);
             if (firstStroll) {
               // À l'aube, chacun sort et gagne un point de la place.
               const angle = Math.random() * Math.PI * 2;
               const radius = 0.08 + Math.random() * 0.16;
-              next[p.id] = {
+              next[p.id] = avoidPlazaObjects({
                 x: clamp(CENTER.x + Math.cos(angle) * radius * 1.25 + (i % 3 - 1) * 0.012, 0.06, 0.94),
                 y: clamp(CENTER.y + Math.sin(angle) * radius, 0.08, 0.9),
-              };
+              });
               return;
             }
             const roll = Math.random();
@@ -1405,7 +2006,7 @@ export function TableProjection({
               const k = 0.27 / dist;
               target = { x: CENTER.x + dx * k * 1.25, y: CENTER.y + dy * k };
             }
-            next[p.id] = target;
+            next[p.id] = avoidPlazaObjects(target);
           });
         return next;
       });
@@ -1414,19 +2015,153 @@ export function TableProjection({
     const timer = window.setInterval(stroll, 2400);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isDaytime, aliveKey, game?.phase]);
+  }, [isDaytime, strollKey, game?.phase]);
+
+  // Pas ambiants du village vectoriel de secours (WebGL absent) :
+  // les figurines glissent en transition CSS (4,2 s en balade, 1,7 s
+  // au retour pressé, voir .token-move) ; on rejoue cette transition
+  // ici pour connaître leur vitesse réelle à chaque instant et
+  // alimenter le même planificateur de pas qu'en 3D. Arrêtée, la
+  // figurine se tait ; fantôme, elle ne pose jamais le pied.
+  useEffect(() => {
+    if (use3d || !publicScreen) return;
+    interface FallbackMotion {
+      from: Pt;
+      to: Pt;
+      start: number;
+      duration: number;
+      visible: boolean;
+      presenceFrom: number;
+    }
+    const motions = new Map<string, FallbackMotion>();
+    // cubic-bezier(0.45, 0.05, 0.35, 1) de .token-move, inversée
+    // par Newton : le temps écoulé donne l'avancement réel.
+    const eased = (x: number): number => {
+      const cx = clamp(x, 0, 1);
+      let u = cx;
+      for (let i = 0; i < 5; i++) {
+        const v = 1 - u;
+        const px = 3 * v * v * u * 0.45 + 3 * v * u * u * 0.35 + u * u * u;
+        const dx = 3 * v * v * 0.45 + 6 * v * u * (0.35 - 0.45) + 3 * u * u * (1 - 0.35);
+        if (Math.abs(dx) < 1e-6) break;
+        u = clamp(u - (px - cx) / dx, 0, 1);
+      }
+      const v = 1 - u;
+      return 3 * v * v * u * 0.05 + 3 * v * u * u + u * u * u;
+    };
+    const posAt = (m: FallbackMotion, now: number): Pt => {
+      const p = eased((now - m.start) / m.duration);
+      return { x: m.from.x + (m.to.x - m.from.x) * p, y: m.from.y + (m.to.y - m.from.y) * p };
+    };
+    const presenceAt = (m: FallbackMotion, now: number): number => {
+      const target = m.visible ? 1 : 0;
+      const p = clamp((now - m.start) / (m.visible ? 1200 : 700), 0, 1);
+      return m.presenceFrom + (target - m.presenceFrom) * p;
+    };
+    let raf = 0;
+    let lastSent = 0;
+    const frame = (now: number) => {
+      raf = requestAnimationFrame(frame);
+      if (now - lastSent < 50) return;
+      lastSent = now;
+      const { tokens, tokenVmin } = fallbackTokensRef.current;
+      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const seen = new Set<string>();
+      const sources: MovementSoundSource[] = tokens.map((token) => {
+        seen.add(token.id);
+        let motion = motions.get(token.id);
+        const currentPos = motion ? posAt(motion, now) : token.pos;
+        const currentPresence = motion ? presenceAt(motion, now) : token.visible ? 1 : 0;
+        if (
+          !motion ||
+          Math.hypot(token.pos.x - motion.to.x, token.pos.y - motion.to.y) > 0.0005 ||
+          token.visible !== motion.visible
+        ) {
+          const snap =
+            !motion ||
+            reduced ||
+            Math.hypot(token.pos.x - currentPos.x, token.pos.y - currentPos.y) > 0.35;
+          motion = {
+            from: snap ? token.pos : currentPos,
+            to: token.pos,
+            start: now,
+            duration: token.visible ? 4200 : 1700,
+            visible: token.visible,
+            presenceFrom: snap ? (token.visible ? 1 : 0) : currentPresence,
+          };
+          motions.set(token.id, motion);
+        }
+        const progress = clamp((now - motion.start) / motion.duration, 0, 1);
+        const pos = posAt(motion, now);
+        // Vitesse du glissement, convertie en unités personnage :
+        // la figurine fait tokenVmin de haut pour 1,24 unité.
+        let speed = 0;
+        if (!reduced && progress < 1) {
+          const span = 0.002;
+          const derivative =
+            (eased(Math.min(1, progress + span)) - eased(Math.max(0, progress - span))) /
+            (Math.min(1, progress + span) - Math.max(0, progress - span));
+          const vx = ((motion.to.x - motion.from.x) * derivative) / (motion.duration / 1000);
+          const vy = ((motion.to.y - motion.from.y) * derivative) / (motion.duration / 1000);
+          const unitPx =
+            ((tokenVmin / 100) * Math.min(window.innerWidth, window.innerHeight)) / 1.24;
+          speed =
+            Math.hypot(vx * window.innerWidth, vy * window.innerHeight) /
+            Math.max(1, unitPx);
+        }
+        const wolfScale =
+          token.wolfKind === "infect_pere_des_loups"
+            ? 1.28
+            : token.wolfKind === "grand_mechant_loup"
+              ? 1.16
+              : token.wolfKind === "loup_blanc"
+                ? 1.11
+                : 1.08;
+        return {
+          id: token.id,
+          speed,
+          presence: presenceAt(motion, now),
+          wolf: token.wolf,
+          ghost: token.ghost,
+          pan: clamp((pos.x - 0.5) / 0.38, -0.8, 0.8),
+          stepLength: token.wolf ? 0.224 * wolfScale : 0.224,
+          weight: token.wolf ? 0.92 + wolfScale * 0.22 : 1,
+          audibility: clamp(0.72 + pos.y * 0.48, 0.72, 1.2),
+          priority: token.awake ? 3 : token.visible ? 1 : 2,
+        };
+      });
+      for (const id of [...motions.keys()]) {
+        if (!seen.has(id)) motions.delete(id);
+      }
+      tableSfx.updateMovement(sources);
+    };
+    raf = requestAnimationFrame(frame);
+    return () => {
+      cancelAnimationFrame(raf);
+      tableSfx.updateMovement([]);
+    };
+  }, [use3d, publicScreen]);
 
   if (!game) {
+    fallbackTokensRef.current = { tokenVmin: 6.8, tokens: [] };
     return (
       <div onContextMenu={preventPublicContextMenu} className="public-surface fixed inset-0 overflow-hidden bg-[#16281d] text-[var(--text)]">
-        <div className="absolute inset-0 flex flex-col items-center justify-center px-8 text-center">
+        {use3d && (
+          <Village3D
+            houses={[]}
+            tokens={[]}
+            lighting="night"
+            center={CENTER}
+            houseVmin={15.5}
+            tokenVmin={6.8}
+            onFail={() => setUse3d(false)}
+          />
+        )}
+        {publicScreen && <TableSoundToggle on={soundsOn} onToggle={toggleSounds} />}
+        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center px-8 text-center">
           <Moon size={34} aria-hidden className="text-[#e9d9a8]" />
           <p className="font-display mt-4 text-[clamp(1.6rem,5vw,3rem)] italic text-[#f5edd6]">
             Le village de Thiercelieux vous attend…
-          </p>
-          <p className="mt-3 max-w-md text-[15px] leading-relaxed text-[#c9bfa5]">
-            Crée une partie en mode « Projecteur sur la table », place les joueurs autour de la table, et le village
-            prendra vie ici.
           </p>
         </div>
       </div>
@@ -1434,7 +2169,14 @@ export function TableProjection({
   }
 
   const count = game.players.length;
-  const houseVmin = count <= 8 ? 15.5 : count <= 12 ? 12.5 : count <= 18 ? 10 : count <= 26 ? 8.2 : 6.6;
+  const houseVmin = count <= 8 ? 15.5 : count <= 12 ? 12.5 : count <= 18 ? 10 : count <= 26 ? 8.2 : count <= 36 ? 6.6 : 5.4;
+  // Étiquettes de maisons en très grande partie : à 47 joueurs, les
+  // places voisines sont à ~4 % de la largeur l'une de l'autre — une
+  // étiquette de 22 vw en recouvrait trois. On resserre police et
+  // largeur par paliers (le prénom complet reste dans le libellé
+  // accessible de la maison et dans la liste du vote).
+  const labelFontSize = count > 36 ? "clamp(8px, 1.15vmin, 11px)" : count > 26 ? "clamp(9px, 1.4vmin, 13px)" : "clamp(10px, 1.7vmin, 16px)";
+  const labelMaxWidth = count > 36 ? "13vw" : count > 26 ? "16vw" : "22vw";
   const tokenVmin = Math.max(3.4, houseVmin * 0.44);
   const voteReveal = game.voteReveal;
   // Pendant la révélation du vote, l'annonce de l'enchaînement (tir du
@@ -1487,7 +2229,6 @@ export function TableProjection({
   const voteRevealArt = voteReveal?.servanteSwap ? roleArt("servante") : roleArt(voteReveal?.roleId);
   const targetPlayer = targetId ? game.players.find((p) => p.id === targetId) : undefined;
   const awakeList = [...awake.keys()];
-  const selectedPlayer = placing ? game.players.find((p) => p.id === selectedHouseId) : undefined;
 
   /* ------------------------------------------------ toucher une maison
    * Selon le temps de la partie, toucher la maison d'un joueur fait
@@ -1505,61 +2246,8 @@ export function TableProjection({
    */
   const emptyBeat = isEmptyNightBeat(game);
   const vanished = isVanishedStep(game);
-  // Au tour du rôle emprunté par le Comédien, le texte explicatif dit
-  // d'abord s'il est rappelé seul (vrai rôle absent ou mort) ou avec le
-  // vrai titulaire, pouvoir partagé.
-  const currentStep =
-    game.phase === "night" && !emptyBeat && !vanished && stepKey
-      ? nightSteps(game).find((st) => st.key === stepKey)
-      : undefined;
-  const borrowedStepNote =
-    currentStep?.roleId &&
-    game.comedienBorrowedRoleId === currentStep.roleId &&
-    currentStep.key !== "comedien"
-      ? comedienStepNote(game, currentStep.roleId)
-      : null;
-  // Indices Sœurs/Frères dynamiques : le nombre de détenteurs en vie du
-  // pouvoir (Comédien emprunteur compris) dit combien de maisons
-  // s'ouvrent cette nuit — une Sœur seule, deux Frères sur trois…
-  const siblingHint = (roleId: "deux_soeurs" | "trois_freres"): string => {
-    const holders = aliveRolePowerHolders(game, roleId);
-    const n = holders.length;
-    const comedienAmong = holders.some((h) => h.roleId === "comedien");
-    if (roleId === "deux_soeurs") {
-      if (n >= 3) return `Les Deux Sœurs se réveillent ensemble, chaque nuit : ${n} maisons s'ouvrent — le Comédien les a rejointes — et elles se reconnaissent en silence.`;
-      if (n === 2)
-        return comedienAmong
-          ? "Les Deux Sœurs se réveillent ensemble, chaque nuit : deux maisons, deux sœurs — dont le Comédien, qui a emprunté leur rôle."
-          : "Les Deux Sœurs se réveillent ensemble, chaque nuit : deux maisons, deux sœurs.";
-      return comedienAmong
-        ? "Le Comédien a emprunté le rôle des Deux Sœurs, mais aucune Sœur n'est là cette nuit : il se réveille seul, une seule maison s'ouvre."
-        : "Une seule Sœur se réveille cette nuit : sa sœur n'est plus là, elle sort seule de sa maison, en silence.";
-    }
-    if (n >= 4) return `Les Trois Frères se réveillent ensemble, chaque nuit : ${n} maisons s'ouvrent — le Comédien les a rejoints — et ils se reconnaissent en silence.`;
-    if (n === 3)
-      return comedienAmong
-        ? "Les Trois Frères se réveillent ensemble, chaque nuit : trois maisons, trois frères — dont le Comédien, qui a emprunté leur rôle."
-        : "Les Trois Frères se réveillent ensemble, chaque nuit : trois maisons, trois frères.";
-    if (n === 2)
-      return comedienAmong
-        ? "Les Trois Frères ne sont plus que deux cette nuit, Comédien compris : deux maisons, deux frères se reconnaissent en silence."
-        : "Les Trois Frères ne sont plus que deux cette nuit : deux maisons, deux frères se reconnaissent en silence.";
-    return comedienAmong
-      ? "Le Comédien a emprunté le rôle des Trois Frères, mais aucun Frère n'est là cette nuit : il se réveille seul, une seule maison s'ouvre."
-      : "Un seul Frère se réveille cette nuit : ses frères ne sont plus là, il sort seul de sa maison, en silence.";
-  };
   const alivePlayers = game.players.filter((p) => p.alive);
   const nameOfPlayer = (id: string | null | undefined) => game.players.find((p) => p.id === id)?.name ?? "";
-  // Incendie confirmé : le tour du Pyromane disparaît de la liste (son
-  // pouvoir est consommé) avant le temps « personne dehors » — l'indice
-  // dit quand même ce qui vient de se passer, maison encore marquée.
-  const pyromaneBurnedHint =
-    vanished && stepKey === "pyromane" && game.pyromaneUsed
-      ? firstPickId
-        ? `La maison de ${nameOfPlayer(firstPickId)} brûle : au matin, ${nameOfPlayer(firstPickId)} deviendra Vagabond — le narrateur gère les suites. « Suivant » pour continuer la nuit.`
-        : "Le Pyromane a incendié un bâtiment cette nuit : le narrateur gère les suites. « Suivant » pour continuer la nuit."
-      : undefined;
-
   // Au vote, toucher un joueur (maison ou nom dans la liste) : la
   // question de la Servante d'abord quand elle peut prendre sa place,
   // sinon l'élimination et la révélation du rôle, en un seul toucher.
@@ -1579,7 +2267,6 @@ export function TableProjection({
   };
 
   interface HouseAction {
-    hint: string;
     verb: (p: Player) => string;
     eligible: (p: Player) => boolean;
     pick: (p: Player) => void;
@@ -1588,9 +2275,6 @@ export function TableProjection({
   if (save && !placing && !voteReveal && !servanteQuestionTarget) {
     if (game.phase === "mayor_election") {
       houseAction = {
-        hint: game.mayorId
-          ? `${nameOfPlayer(game.mayorId)} est élu Maire. « Suivant » pour la tombée de la nuit.`
-          : "Élection du Maire : touche la maison du joueur élu (en cas d'égalité, revotez entre les ex æquo).",
         verb: (p) => `Élire ${p.name} Maire`,
         eligible: (p) => p.alive,
         pick: (p) =>
@@ -1598,7 +2282,6 @@ export function TableProjection({
       };
     } else if (game.phase === "mayor_succession") {
       houseAction = {
-        hint: "Le Maire désigne son successeur : touche sa maison.",
         verb: (p) => `Désigner ${p.name} comme nouveau Maire`,
         eligible: (p) => p.alive,
         // Désignation immédiate : gardée contre le double-toucher,
@@ -1608,9 +2291,7 @@ export function TableProjection({
         },
       };
     } else if (game.phase === "hunter_shot" && game.pendingHunterId) {
-      const hunter = game.players.find((p) => p.id === game.pendingHunterId);
       houseAction = {
-        hint: `${hunter?.name ?? "Le Chasseur"} tire une dernière fois : touche la maison du joueur qu'il emporte.`,
         verb: (p) => `Le Chasseur abat ${p.name}`,
         eligible: (p) => p.alive && p.id !== game.pendingHunterId,
         // Tir immédiat et irréversible : gardé contre le
@@ -1622,14 +2303,12 @@ export function TableProjection({
     } else if (game.phase === "day_vote") {
       if (game.boucDesignationPending) {
         houseAction = {
-          hint: "Le Bouc Émissaire désigne un joueur : touche sa maison, puis choisis vote double ou pas de vote.",
           verb: (p) => `Le Bouc Émissaire désigne ${p.name}`,
           eligible: (p) => p.alive,
           pick: (p) => setBoucPickId(p.id),
         };
       } else {
         houseAction = {
-          hint: "Vote du village : touche la maison du joueur éliminé, ou son nom dans la liste. En cas d'égalité, le Maire tranche — sauf si le Bouc Émissaire est en vie : c'est lui qui tombe.",
           verb: (p) => `Éliminer ${p.name}`,
           eligible: (p) => p.alive,
           pick: pickCondemned,
@@ -1644,9 +2323,6 @@ export function TableProjection({
           // sa carte est retournée et les maisons ne répondent plus —
           // toucher un autre joueur ne dévoile rien d'autre cette nuit.
           houseAction = {
-            hint: night.seerTargetId
-              ? `La Voyante a sondé ${nameOfPlayer(night.seerTargetId)} : sa carte est dévoilée devant sa maison. Une seule carte par nuit — toucher un autre joueur ne dévoilera rien. « Suivant » pour la masquer.`
-              : "La Voyante désigne un personnage : touche sa maison, sa carte se dévoilera en grand devant elle. Une seule carte par nuit.",
             verb: (p) => `La Voyante sonde ${p.name}`,
             eligible: (p) => p.alive && !night.seerTargetId,
             pick: (p) => {
@@ -1660,9 +2336,6 @@ export function TableProjection({
           // arrière, la meute change sa victime pour celle déjà choisie
           // par le Grand Méchant Loup, sa seconde victime est effacée.
           houseAction = {
-            hint: night.wolfVictimId
-              ? `La meute a choisi ${nameOfPlayer(night.wolfVictimId)} : les loups sont devant sa maison. Touche une autre maison pour changer de victime — jamais celle d'un loup.`
-              : "Les loups désignent leur victime : touche la maison du personnage qu'ils mangent — jamais celle d'un loup.",
             verb: (p) => `Les loups mangent ${p.name}`,
             eligible: (p) => p.alive && !isWolfRole(p.roleId),
             pick: (p) => save({ ...game, night: nightWithWolfVictim(night, p.id) }),
@@ -1672,9 +2345,6 @@ export function TableProjection({
           // Seconde victime, jamais un loup, jamais la victime déjà
           // choisie par la meute : leurs maisons ne répondent pas.
           houseAction = {
-            hint: night.gmlVictimId
-              ? `Le Grand Méchant Loup a choisi ${nameOfPlayer(night.gmlVictimId)} comme seconde victime.`
-              : `Le Grand Méchant Loup se réveille encore : touche la maison de sa seconde victime — ni un loup${night.wolfVictimId ? `, ni ${nameOfPlayer(night.wolfVictimId)}, déjà choisi par la meute` : ""}.`,
             verb: (p) => `Le Grand Méchant Loup mange ${p.name}`,
             eligible: (p) => p.alive && !isWolfRole(p.roleId) && p.id !== night.wolfVictimId,
             pick: (p) => save({ ...game, night: nightWithGmlVictim(night, p.id) }),
@@ -1689,9 +2359,6 @@ export function TableProjection({
           // tour si le Comédien a emprunté la Gitane : l'étape est la
           // même, le marqueur lune se pose devant la maison du Spirite.
           houseAction = {
-            hint: night.spiriteId
-              ? `${nameOfPlayer(night.spiriteId)} sera le Spirite : au matin, il posera sa question au premier éliminé. Touche une autre maison pour changer, la même pour annuler.`
-              : "La Gitane peut désigner un Spirite : touche sa maison — au matin, il posera sa question au premier éliminé. Optionnel : « Suivant » sans Spirite est possible.",
             verb: (p) =>
               night.spiriteId === p.id
                 ? `Annuler la désignation de ${p.name} comme Spirite`
@@ -1702,9 +2369,6 @@ export function TableProjection({
           break;
         case "loup_blanc":
           houseAction = {
-            hint: night.whiteWolfVictimId
-              ? `Le Loup-Garou Blanc éliminera ${nameOfPlayer(night.whiteWolfVictimId)}. Touche sa maison pour renoncer.`
-              : "Le Loup-Garou Blanc peut éliminer un loup de la meute : touche sa maison, ou « Suivant » pour s'abstenir.",
             verb: (p) => `Le Loup-Garou Blanc élimine ${p.name}`,
             eligible: (p) => p.alive && isPackWolf(p.roleId),
             pick: (p) => setNight({ whiteWolfVictimId: night.whiteWolfVictimId === p.id ? null : p.id }),
@@ -1712,9 +2376,6 @@ export function TableProjection({
           break;
         case "corbeau":
           houseAction = {
-            hint: game.crowTargetId
-              ? `La carte du Corbeau est devant la maison de ${nameOfPlayer(game.crowTargetId)} : +2 voix contre lui au vote.`
-              : "Le Corbeau désigne le joueur à suspecter : touche sa maison, sa carte se posera devant elle.",
             verb: (p) => `Le Corbeau suspecte ${p.name}`,
             eligible: (p) => p.alive,
             pick: (p) => save({ ...game, crowTargetId: p.id }),
@@ -1723,9 +2384,6 @@ export function TableProjection({
         case "salvateur": {
           const prev = game.prevGuardTargetId;
           houseAction = {
-            hint: night.guardTargetId
-              ? `${nameOfPlayer(night.guardTargetId)} est protégé des loups pour cette nuit.`
-              : `Le Salvateur choisit qui protéger des loups cette nuit : touche sa maison.${prev ? ` Pas ${nameOfPlayer(prev)} : déjà protégé la nuit dernière.` : ""}`,
             verb: (p) => `Le Salvateur protège ${p.name}`,
             eligible: (p) => p.alive && p.id !== prev,
             pick: (p) => setNight({ guardTargetId: p.id }),
@@ -1735,16 +2393,13 @@ export function TableProjection({
         case "enfant_sauvage": {
           const enfantHolders = aliveRolePowerHolders(game, "enfant_sauvage");
           houseAction = {
-            hint: game.enfantModeleId
-              ? `Le modèle de l'Enfant Sauvage est ${nameOfPlayer(game.enfantModeleId)} : s'il meurt, l'Enfant se réveillera avec les loups.`
-              : "L'Enfant Sauvage choisit son modèle : touche sa maison.",
-            verb: (p) => `L'Enfant Sauvage prend ${p.name} pour modèle`,
+            verb: (p) => `L’Enfant Sauvage prend ${p.name} pour modèle`,
             eligible: (p) => p.alive && !enfantHolders.some((h) => h.id === p.id),
             pick: (p) =>
               save({
                 ...game,
                 enfantModeleId: p.id,
-                journal: journal(game, `L'Enfant Sauvage a choisi son modèle : ${p.name}.`),
+                journal: journal(game, `L’Enfant Sauvage a choisi son modèle : ${p.name}.`),
               }),
           };
           break;
@@ -1752,14 +2407,9 @@ export function TableProjection({
         case "cupidon": {
           // Un seul couple pour toute la partie, comme sur le téléphone
           // et la projection : dès que deux joueurs sont liés, les
-          // maisons ne répondent plus — et l'indice ne nomme personne.
+          // maisons ne répondent plus.
           const loversLinked = game.players.filter((p) => p.loverId).length >= 2;
           houseAction = {
-            hint: loversLinked
-              ? "Les amoureux sont liés pour la partie. « Suivant » pour continuer."
-              : firstPickId
-                ? `Cupidon a touché ${nameOfPlayer(firstPickId)} : touche le second personnage, ils seront liés.`
-                : "Cupidon lie deux personnages : touche la maison du premier.",
             verb: (p) => `Cupidon désigne ${p.name}`,
             eligible: (p) => !loversLinked && p.alive && p.id !== firstPickId,
             pick: (p) => {
@@ -1806,17 +2456,6 @@ export function TableProjection({
             setFirstPickId(null);
           };
           houseAction = {
-            hint: done
-              ? charmedTonight.length > 0
-                ? `Le Joueur de Flûte a charmé ${charmedTonight.length >= 2 ? "deux personnages" : "un personnage"} cette nuit : son tour est terminé. « Suivant » pour continuer.`
-                : "Tous les joueurs en vie sont déjà charmés : le Joueur de Flûte n'a plus personne à charmer. « Suivant » pour continuer."
-              : single
-                ? charmedTonight.length === 1
-                  ? "Le Joueur de Flûte a déjà charmé un personnage cette nuit : touche la maison du second."
-                  : "Il ne reste qu'un personnage à charmer : touche sa maison, le Joueur de Flûte le charmera."
-                : firstPickId
-                  ? `Le Joueur de Flûte a charmé ${nameOfPlayer(firstPickId)} : touche le second personnage.`
-                  : "Le Joueur de Flûte charme deux personnages : touche la maison du premier.",
             verb: (p) => `Le Joueur de Flûte charme ${p.name}`,
             eligible: (p) =>
               !done &&
@@ -1847,13 +2486,6 @@ export function TableProjection({
           // verrouille aussi.
           const sniffed = Boolean(night.foxTargetId) || night.foxLostPower;
           houseAction = {
-            hint: night.foxTargetId
-              ? night.foxLostPower
-                ? `Aucun loup à côté de ${nameOfPlayer(night.foxTargetId)} : le Renard perd son pouvoir.`
-                : `Un loup rôde à côté de ${nameOfPlayer(night.foxTargetId)} : le Renard garde son pouvoir.`
-              : night.foxLostPower
-                ? "Aucun loup parmi les trois flairés : le Renard perd son pouvoir."
-                : "Le Renard flaire un personnage : touche sa maison — si un loup est à sa droite ou à sa gauche, il garde son pouvoir.",
             verb: (p) => `Le Renard flaire ${p.name} et ses voisins`,
             eligible: (p) => !sniffed && p.alive,
             pick: (p) => {
@@ -1865,7 +2497,7 @@ export function TableProjection({
                 night: { ...night, foxTargetId: p.id, foxLostPower: !hasWolf },
                 journal: journal(
                   game,
-                  `Le Renard flaire ${trio.map((x) => x.name).join(", ")} : ${hasWolf ? "un loup rôde parmi eux, il garde son pouvoir." : "aucun loup — il perd son pouvoir."}`,
+                  `Le Renard flaire ${trio.map((x) => x.name).join(", ")} : ${hasWolf ? "un loup rôde parmi eux, il garde son pouvoir." : "aucun loup — il perd son pouvoir."}`,
                 ),
               });
             },
@@ -1884,12 +2516,9 @@ export function TableProjection({
           // narrateur, comme sur téléphone et projection classique.
           const designated = firstPickId ? game.players.find((x) => x.id === firstPickId && x.alive) : undefined;
           houseAction = {
-            hint: designated
-              ? `Maison de ${designated.name} désignée : retouche-la pour confirmer l'incendie — une seule fois dans la partie — ou touche une autre maison pour changer de bâtiment. Au matin, ${designated.name} deviendra Vagabond ; si c'était la victime des loups, le premier Loup-Garou à sa droite sera carbonisé et il n'y aura pas de victime : le narrateur gère ces suites, comme sur téléphone et projection. « Suivant » sans confirmer : le Pyromane ne brûle rien ce soir et garde son pouvoir.`
-              : "Le Pyromane peut incendier un bâtiment, une seule fois dans la partie : touche la maison d'un joueur vivant pour désigner le bâtiment et son occupant, puis retouche la même maison pour confirmer. Au matin, l'occupant deviendra Vagabond ; si le bâtiment abritait la victime des loups, le premier Loup-Garou à sa droite sera carbonisé et il n'y aura pas de victime — le narrateur gère ces suites, comme sur téléphone et projection. « Suivant » sans toucher : il ne brûle rien ce soir et garde son pouvoir.",
             verb: (p) =>
               designated?.id === p.id
-                ? `Confirmer l'incendie de la maison de ${p.name}`
+                ? `Confirmer l’incendie de la maison de ${p.name}`
                 : designated
                   ? `Le Pyromane désigne plutôt la maison de ${p.name} à incendier`
                   : `Le Pyromane désigne la maison de ${p.name} à incendier`,
@@ -1904,7 +2533,7 @@ export function TableProjection({
                 pyromaneUsed: true,
                 journal: journal(
                   game,
-                  `Le Pyromane incendie la maison de ${p.name} : au matin, le bâtiment sera retiré et ${p.name} deviendra Vagabond (suites gérées par le narrateur).`,
+                  `Le Pyromane incendie la maison de ${p.name} : au matin, le bâtiment sera retiré et ${p.name} deviendra Vagabond (suites gérées par le narrateur).`,
                 ),
               });
               // firstPickId reste posé : la maison brûlée garde son
@@ -1916,7 +2545,6 @@ export function TableProjection({
         case "sorciere":
           if (witchPoisonMode) {
             houseAction = {
-              hint: "Potion de mort : touche la maison du personnage que la Sorcière empoisonne.",
               verb: (p) => `La Sorcière empoisonne ${p.name}`,
               eligible: (p) => p.alive && witchPoisonWastedReason(game, p.id) === null,
               pick: (p) => {
@@ -2060,12 +2688,39 @@ export function TableProjection({
     persistLayout(layout);
   };
 
-  const tokenPos = (p: Player, index: number): { pos: Pt; visible: boolean; wolf: boolean } => {
+  const tokenPos = (
+    p: Player,
+    index: number,
+  ): { pos: Pt; visible: boolean; wolf: boolean; wolfKind: WolfKind | null; ghost: boolean } => {
     const seat = renderSeatOf(viewGame, p, index);
     const house = houseOf(seat);
     const isAwake = awake.has(p.id);
-    const wolfForm = awake.get(p.id) === true || (winner === "loups" && isWolfRole(p.roleId));
-    if (!p.alive && !isAwake) return { pos: house, visible: false, wolf: false };
+    const wolfForm =
+      awake.get(p.id) === true ||
+      ((winner === "loups" || winner === "loup_blanc") && isWolfRole(p.roleId));
+    // Quel loup-garou il est : son rôle, ou celui que le Comédien
+    // a emprunté cette nuit — pelage et carrure suivent le rôle
+    // joué (Loup Blanc en blanc, Infect Père des Loups gris et
+    // plus grand…). Un infecté, un Chien-Loup ou un Enfant
+    // Sauvage devenu loup est un simple Loup-Garou brun.
+    const wolfKind: WolfKind | null = !wolfForm
+      ? null
+      : isWolfRole(p.roleId)
+        ? (p.roleId as WolfKind)
+        : p.roleId === "comedien" && isWolfRole(game.comedienBorrowedRoleId)
+          ? (game.comedienBorrowedRoleId as WolfKind)
+          : "loup_garou";
+    // Un mort ne se balade plus sous sa forme de vivant : le jour
+    // (et pendant la révélation du vote, même si la nuit suivante a
+    // déjà commencé derrière la carte), il dérive en fantôme —
+    // forme générique, ni personnage ni loup, donc aucun rôle ne
+    // se devine. La nuit, le fantôme s'efface et reste chez lui.
+    // Seule exception : le Chasseur mort qui tire sort en humain
+    // pour son dernier tir (isAwake), puis redevient fantôme.
+    const ghost = !p.alive && !isAwake;
+    if (ghost && lighting === "night" && !voteReveal) {
+      return { pos: house, visible: false, wolf: false, wolfKind: null, ghost: true };
+    }
     // Tombée de la nuit : chaque villageois en vie rentre chez lui, pas
     // dehors — il marche jusqu'à sa maison et s'efface à l'intérieur ;
     // il ne reste que les maisons, fenêtres allumées, et les prénoms.
@@ -2073,7 +2728,7 @@ export function TableProjection({
     // (« personne dehors »), personne n'est éveillé : le rôle qui vient
     // de jouer rentre en s'effaçant dans sa maison, comme les autres,
     // et le village reste vide jusqu'au « Suivant » suivant.
-    if (allHome) return { pos: house, visible: false, wolf: false };
+    if (allHome && !ghost) return { pos: house, visible: false, wolf: false, wolfKind: null, ghost };
     if (isAwake) {
       if (targetPlayer && targetPlayer.id !== p.id) {
         const tIndex = game.players.findIndex((x) => x.id === targetPlayer.id);
@@ -2088,6 +2743,8 @@ export function TableProjection({
           pos: { x: clamp(base.x + (-dy / len) * spread, 0.04, 0.96), y: clamp(base.y + (dx / len) * spread, 0.05, 0.94) },
           visible: true,
           wolf: wolfForm,
+          wolfKind,
+          ghost: false,
         };
       }
       if (awakeList.length > 1) {
@@ -2097,12 +2754,24 @@ export function TableProjection({
           pos: { x: CENTER.x + Math.cos(angle) * 0.105, y: CENTER.y + Math.sin(angle) * 0.085 },
           visible: true,
           wolf: wolfForm,
+          wolfKind,
+          ghost: false,
         };
       }
-      return { pos: doorOf(seat), visible: true, wolf: wolfForm };
+      return { pos: doorOf(seat), visible: true, wolf: wolfForm, wolfKind, ghost: false };
     }
-    if (lighting === "night") return { pos: house, visible: false, wolf: false };
-    return { pos: wander[p.id] ?? doorOf(seat), visible: true, wolf: wolfForm };
+    if (lighting === "night" && !voteReveal)
+      return { pos: house, visible: false, wolf: false, wolfKind: null, ghost };
+    // Le jour, vivants en balade et fantômes en dérive partagent la
+    // place ; pendant la révélation du vote, les fantômes restent
+    // dehors même si la nuit a commencé derrière la carte.
+    return {
+      pos: wander[p.id] ?? doorOf(seat),
+      visible: true,
+      wolf: ghost ? false : wolfForm,
+      wolfKind: ghost ? null : wolfKind,
+      ghost,
+    };
   };
 
   const tokenPositions = game.players.map((p, i) => tokenPos(p, i));
@@ -2134,24 +2803,123 @@ export function TableProjection({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tokenSignature]);
 
-  return (
-    <div ref={rootRef} onContextMenu={preventPublicContextMenu} className="public-surface fixed inset-0 overflow-hidden bg-[#24401f] text-[var(--text)]">
-      <VillageBackdrop game={viewGame} lighting={lighting} />
+  // Ce que la scène 3D dessine : les maisons aux mêmes endroits que les
+  // boutons DOM qui les rendent touchables, les villageois vers les mêmes
+  // destinations que les anciennes figurines.
+  const houses3d = game.players.map((p, i) => ({
+    id: p.id,
+    index: i,
+    pt: houseOf(renderSeatOf(viewGame, p, i)),
+    alive: p.alive,
+    selected: placing && selectedHouseId === p.id,
+    picked:
+      !placing &&
+      (firstPickId === p.id ||
+        boucPickId === p.id ||
+        (game.phase === "mayor_election" && game.mayorId === p.id) ||
+        (stepKey === "voyante" && game.night.seerTargetId === p.id) ||
+        (stepKey === "gitane" && game.night.spiriteId === p.id)),
+  }));
+  const tokens3d = game.players.map((p, i) => {
+    const t = tokenPositions[i] ?? tokenPos(p, i);
+    return {
+      id: p.id,
+      index: i,
+      pt: t.pos,
+      homePt: doorOf(renderSeatOf(viewGame, p, i)),
+      visible: t.visible,
+      wolf: t.wolf,
+      wolfKind: t.wolfKind,
+      awake: awake.has(p.id),
+      ghost: t.ghost,
+    };
+  });
+  // Mêmes destinations pour les pas du village vectoriel de secours.
+  fallbackTokensRef.current = {
+    tokenVmin,
+    tokens: game.players.map((p, i) => {
+      const t = tokenPositions[i] ?? tokenPos(p, i);
+      return {
+        id: p.id,
+        pos: t.pos,
+        visible: t.visible,
+        wolf: t.wolf,
+        wolfKind: t.wolfKind,
+        ghost: t.ghost,
+        awake: awake.has(p.id),
+      };
+    }),
+  };
+  // Partenaire de discussion de chacun, pour la bulle et son libellé.
+  const chatPartnerById = new Map<string, string>();
+  for (const pair of chatPairs) {
+    chatPartnerById.set(pair.aId, pair.bId);
+    chatPartnerById.set(pair.bId, pair.aId);
+  }
 
-      {/* voile de nuit / d'aube */}
+  return (
+    <div
+      ref={rootRef}
+      onContextMenu={preventPublicContextMenu}
+      onClickCapture={(e) => {
+        // Petit clic bois sur les boutons de la table ; les maisons et
+        // « Suivant » ont leur propre son, le bouton son aussi.
+        if (!publicScreen) return;
+        const btn = (e.target as HTMLElement).closest("button");
+        if (btn && !btn.hasAttribute("data-no-click-sound")) tableSfx.play("ui-click");
+      }}
+      className="public-surface fixed inset-0 overflow-hidden bg-[#24401f] text-[var(--text)]"
+    >
+      {publicScreen && <TableSoundToggle on={soundsOn} onToggle={toggleSounds} />}
+      {use3d ? (
+        <Village3D
+          houses={houses3d}
+          tokens={tokens3d}
+          lighting={lighting}
+          center={CENTER}
+          houseVmin={houseVmin}
+          tokenVmin={tokenVmin}
+          onFail={() => setUse3d(false)}
+          onChatChange={setChatPairs}
+          onMovement={
+            publicScreen
+              ? (sources) => tableSfx.updateMovement(sources)
+              : undefined
+          }
+          onTokenScreen={(id, xPct, yPct) => {
+            const el = tokenLabelRefs.current.get(id);
+            if (el) {
+              el.style.left = `${xPct}%`;
+              el.style.top = `${yPct}%`;
+            }
+            const bubble = chatBubbleRefs.current.get(id);
+            if (bubble) {
+              bubble.style.left = `${xPct}%`;
+              bubble.style.top = `${yPct}%`;
+            }
+          }}
+        />
+      ) : (
+        <VillageBackdrop game={viewGame} lighting={lighting} />
+      )}
+
+      {/* voile de nuit / d'aube du village vectoriel ; en 3D, la lumière
+          de la scène fait le travail et il ne reste qu'un vignettage
+          discret, comme le bord d'une peinture */}
       <div
         aria-hidden
         className="pointer-events-none absolute inset-0 z-10 transition-all duration-[2600ms]"
         style={{
-          background:
-            lighting === "night"
+          background: use3d
+            ? "radial-gradient(ellipse 96% 92% at 50% 44%, rgba(0,0,0,0) 62%, rgba(8,8,24,0.28) 100%)"
+            : lighting === "night"
               ? "radial-gradient(ellipse 90% 80% at 50% 42%, rgba(10,14,44,0.20) 0%, rgba(5,8,32,0.46) 100%)"
               : lighting === "dawn"
                 ? "linear-gradient(180deg, rgba(255,166,88,0.20) 0%, rgba(255,190,120,0.05) 45%, rgba(60,40,80,0.14) 100%)"
                 : "radial-gradient(ellipse 95% 85% at 50% 40%, rgba(255,244,200,0.10) 0%, rgba(0,0,0,0) 60%)",
         }}
       />
-      {lighting === "night" && (
+      {!use3d && lighting === "night" && (
         <>
           {Array.from({ length: 42 }, (_, i) => (
             <span
@@ -2186,8 +2954,8 @@ export function TableProjection({
         </>
       )}
 
-      {/* réverbères de la place */}
-      {LAMP_SPOTS.map((spot, i) => (
+      {/* réverbères de la place (en 3D, ce sont de vrais lampadaires) */}
+      {!use3d && LAMP_SPOTS.map((spot, i) => (
         <div
           key={i}
           aria-hidden
@@ -2280,7 +3048,9 @@ export function TableProjection({
                 className="marker-ring pointer-events-none absolute left-1/2 top-1/2 block h-[116%] w-[116%] rounded-full border-[3px] border-[#ffe9ad]/90"
               />
             )}
-            <HouseFigure index={i} alive={p.alive} night={lighting === "night"} rotation={rotation} />
+            {!use3d && (
+              <HouseFigure index={i} alive={p.alive} night={lighting === "night"} rotation={rotation} />
+            )}
           </>
         );
         // La zone tactile déborde la maison dessinée (pseudo-élément
@@ -2299,7 +3069,11 @@ export function TableProjection({
                 onPointerMove={moveDrag}
                 onPointerUp={endDrag}
                 onPointerCancel={cancelDrag}
-                onClick={() => setSelectedHouseId(p.id)}
+                data-no-click-sound=""
+                onClick={() => {
+                  if (publicScreen) tableSfx.play("place-house");
+                  setSelectedHouseId(p.id);
+                }}
                 onKeyDown={(e) => {
                   const step = e.shiftKey ? 0.05 : 0.02;
                   if (e.key === "ArrowLeft") { e.preventDefault(); nudgeHouse(p, -step, 0); }
@@ -2316,7 +3090,11 @@ export function TableProjection({
               <button
                 type="button"
                 aria-label={action.verb(p)}
-                onClick={() => action.pick(p)}
+                data-no-click-sound=""
+                onClick={() => {
+                  if (publicScreen) tableSfx.play("ui-select");
+                  action.pick(p);
+                }}
                 className="absolute z-20 min-h-0 cursor-pointer touch-manipulation select-none bg-transparent p-0 outline-none transition-transform duration-150 before:absolute before:left-1/2 before:top-1/2 before:h-[max(100%,44px)] before:w-[max(100%,44px)] before:-translate-x-1/2 before:-translate-y-1/2 before:content-[''] hover:scale-[1.04] focus-visible:ring-4 focus-visible:ring-[#ffe9ad] active:scale-[0.98]"
                 style={houseStyle}
               >
@@ -2339,17 +3117,20 @@ export function TableProjection({
                   ? "border-[#ffe9ad] bg-[#c9a24b] font-semibold text-[#221806]"
                   : p.alive
                     ? "border-[#ece1c6]/35 bg-black/55 text-[#f5edd6]"
-                    : "border-white/10 bg-black/45 text-[#9a927e] line-through"
+                    : "border-white/20 bg-black/70 text-[#c9c0aa] line-through"
               }`}
               style={{
                 left: `${labelPos.x * 100}%`,
                 top: `${labelPos.y * 100}%`,
-                fontSize: "clamp(10px, 1.7vmin, 16px)",
-                maxWidth: "22vw",
+                fontSize: labelFontSize,
+                maxWidth: labelMaxWidth,
               }}
             >
+              {/* Mort : barré, et étiquette assez sombre/claire pour rester
+                  lisible sur le sol clair du village le jour (pas seulement
+                  « plus grise » que celle des vivants). */}
               {p.isMayor && p.alive && <Crown size={13} aria-hidden className={`shrink-0 ${selected ? "text-[#221806]" : "text-[var(--accent-hi)]"}`} />}
-              <span className="font-display truncate">{p.name}</span>
+              <span className="font-display truncate">{houseLabelName(p.name, count)}</span>
             </div>
           </div>
         );
@@ -2389,12 +3170,83 @@ export function TableProjection({
 
       {/* villageois / loups */}
       {game.players.map((p, i) => {
-        const { pos, visible, wolf } = tokenPositions[i] ?? tokenPos(p, i);
+        const { pos, visible, wolf, wolfKind, ghost } = tokenPositions[i] ?? tokenPos(p, i);
         const isAwake = awake.has(p.id);
+        if (use3d) {
+          // Le villageois lui-même marche dans la scène 3D ; il ne reste
+          // en DOM que son prénom quand il est éveillé, et sa bulle
+          // quand il discute avec un voisin croisé le jour — collés
+          // au-dessus de sa tête par la scène à chaque image.
+          const chatPartnerId = chatPartnerById.get(p.id);
+          const chatPartner = chatPartnerId
+            ? game.players.find((x) => x.id === chatPartnerId)
+            : undefined;
+          return (
+            <div key={p.id}>
+              <div
+                ref={(el) => {
+                  if (el) tokenLabelRefs.current.set(p.id, el);
+                  else tokenLabelRefs.current.delete(p.id);
+                }}
+                className="pointer-events-none absolute z-[26] -translate-x-1/2 -translate-y-full"
+                style={{
+                  left: `${pos.x * 100}%`,
+                  top: `${pos.y * 100}%`,
+                  opacity: visible && isAwake ? 1 : 0,
+                  transition: "opacity 0.5s ease",
+                }}
+                role="img"
+                aria-label={
+                  ghost && visible
+                    ? `${p.name}, éliminé, dérive en fantôme dans le village`
+                    : wolf
+                      ? `${p.name} rôde sous forme de loup-garou`
+                      : chatPartner && visible
+                        ? `${p.name} discute avec ${chatPartner.name}`
+                        : isAwake
+                          ? `${p.name} est sorti de sa maison`
+                          : allHome && p.alive
+                            ? `${p.name} est chez lui`
+                            : undefined
+                }
+                aria-hidden={!visible}
+              >
+                <span
+                  aria-hidden
+                  className="font-display block max-w-[34vw] truncate whitespace-nowrap rounded-full bg-black/65 px-2 py-px text-[#ffe9ad]"
+                  style={{ fontSize: "clamp(9px, 1.5vmin, 14px)" }}
+                >
+                  {houseLabelName(p.name, count)}
+                </span>
+              </div>
+              {chatPartner && visible && (
+                <div
+                  ref={(el) => {
+                    if (el) chatBubbleRefs.current.set(p.id, el);
+                    else chatBubbleRefs.current.delete(p.id);
+                  }}
+                  aria-hidden
+                  className="chat-bubble pointer-events-none absolute z-[38] flex items-center justify-center gap-[0.32em]"
+                  style={{
+                    left: `${pos.x * 100}%`,
+                    top: `${pos.y * 100}%`,
+                    width: "clamp(40px, 6.2vmin, 58px)",
+                    height: "clamp(26px, 4vmin, 38px)",
+                    fontSize: "clamp(5px, 0.85vmin, 8px)",
+                  }}
+                >
+                  <span className="chat-dot" />
+                  <span className="chat-dot" style={{ animationDelay: "0.18s" }} />
+                  <span className="chat-dot" style={{ animationDelay: "0.36s" }} />
+                </div>
+              )}
+            </div>
+          );
+        }
         return (
           <div
             key={p.id}
-            className="token-move pointer-events-none absolute z-[26]"
+            className={`token-move pointer-events-none absolute z-[26] ${visible ? "" : "token-return-home"}`}
             style={{
               left: `${pos.x * 100}%`,
               top: `${pos.y * 100}%`,
@@ -2405,13 +3257,15 @@ export function TableProjection({
             }}
             role="img"
             aria-label={
-              wolf
-                ? `${p.name} rôde sous forme de loup`
-                : isAwake
-                  ? `${p.name} est sorti de sa maison`
-                  : allHome && p.alive
-                    ? `${p.name} est chez lui`
-                    : undefined
+              ghost && visible
+                ? `${p.name}, éliminé, dérive en fantôme dans le village`
+                : wolf
+                  ? `${p.name} rôde sous forme de loup-garou`
+                  : isAwake
+                    ? `${p.name} est sorti de sa maison`
+                    : allHome && p.alive
+                      ? `${p.name} est chez lui`
+                      : undefined
             }
             aria-hidden={!visible}
           >
@@ -2422,14 +3276,16 @@ export function TableProjection({
               className="token-facing relative h-full w-full"
               style={{ transform: `scaleX(${facing[p.id] ?? 1})` }}
             >
-              <div
-                className={visible ? "token-bob relative h-full w-full" : "relative h-full w-full"}
-                style={{ animationDelay: `${(i % 7) * 0.11}s`, animationDuration: `${0.88 + (i % 4) * 0.07}s` }}
-              >
+              {/* Aucun balancement propre : la figurine glisse, point.
+                  Le dandinement d'avant se lisait comme un tremblement
+                  de haut en bas, comme sur la table 3D. */}
+              <div className={`relative h-full w-full ${ghost ? "ghost-float" : ""}`}>
                 <TokenFigure
                   color={CLOAK_COLORS[i % CLOAK_COLORS.length] ?? "#7a4a8c"}
                   wolf={wolf}
-                  lantern={isAwake && lighting === "night" && !wolf}
+                  wolfKind={wolfKind}
+                  ghost={ghost}
+                  lantern={isAwake && lighting === "night" && !wolf && !ghost}
                   variant={i}
                 />
               </div>
@@ -2440,7 +3296,7 @@ export function TableProjection({
                 className="font-display absolute left-1/2 top-full mt-0.5 max-w-[34vw] -translate-x-1/2 truncate whitespace-nowrap rounded-full bg-black/65 px-2 py-px text-[#ffe9ad]"
                 style={{ fontSize: "clamp(9px, 1.5vmin, 14px)" }}
               >
-                {p.name}
+                {houseLabelName(p.name, count)}
               </span>
             )}
           </div>
@@ -2468,14 +3324,18 @@ export function TableProjection({
 
       {/* annonce / verdict, en haut de la table */}
       {(announcement || winner) && (
-        <div className="pointer-events-none absolute inset-x-0 top-[4%] z-[45] flex justify-center px-4 tv:top-[7%]">
-          <div className={`rise-in max-w-3xl rounded-2xl bg-black/52 px-7 text-center shadow-[0_20px_60px_rgba(0,0,0,0.55)] backdrop-blur-[3px] ${(announcement?.lines.length ?? 0) > 7 ? "py-3" : "py-5"}`}>
+        <div className="pointer-events-none absolute inset-x-0 top-[max(4%,calc(var(--twsa-safe-area-inset-top)+12px))] z-[45] flex justify-center px-safe-offset-4 tv:top-[7%]">
+          {/* Plaque bornée à l'écran et défilante : beaucoup de morts
+              et des prénoms longs ne doivent ni sortir du cadre
+              (TV 960×540, mobile 390 px) ni recouvrir tout le village
+              sans moyen de lire la fin de l'annonce. */}
+          <div className={`rise-in pointer-events-auto max-h-[82dvh] max-w-3xl overflow-y-auto overscroll-contain rounded-2xl bg-black/52 px-7 text-center shadow-[0_20px_60px_rgba(0,0,0,0.55)] backdrop-blur-[3px] tv:max-h-[78dvh] ${(announcement?.lines.length ?? 0) > 7 ? "py-3" : "py-5"}`}>
             <OrnamentRule className="mx-auto w-52 max-w-full" />
             <p className={`font-sc mt-3 leading-[1.08] text-[#f5edd6] drop-shadow-[0_2px_14px_rgba(0,0,0,0.9)] ${(announcement?.lines.length ?? 0) > 7 ? "text-[clamp(1.15rem,3vw,2rem)]" : (announcement?.lines.length ?? 0) > 4 ? "text-[clamp(1.3rem,3.6vw,2.5rem)]" : "text-[clamp(1.5rem,4.4vw,3.2rem)]"}`}>
               {announcement ? announcement.title : winnerLabel(winner as NonNullable<typeof winner>)}
             </p>
             {(announcement ? announcement.lines : [game.sceneText]).map((line, i) => (
-              <p key={i} className={`font-display italic text-[#e9dfc6] ${(announcement?.lines.length ?? 0) > 7 ? "mt-1.5 text-[clamp(0.9rem,1.8vw,1.2rem)] leading-tight" : (announcement?.lines.length ?? 0) > 4 ? "mt-2 text-[clamp(0.98rem,2.2vw,1.45rem)] leading-snug" : "mt-2.5 text-[clamp(1.05rem,2.6vw,1.8rem)] leading-snug"}`}>
+              <p key={i} className={`font-display italic text-[#e9dfc6] [overflow-wrap:anywhere] ${(announcement?.lines.length ?? 0) > 7 ? "mt-1.5 text-[clamp(0.9rem,1.8vw,1.2rem)] leading-tight" : (announcement?.lines.length ?? 0) > 4 ? "mt-2 text-[clamp(0.98rem,2.2vw,1.45rem)] leading-snug" : "mt-2.5 text-[clamp(1.05rem,2.6vw,1.8rem)] leading-snug"}`}>
                 {line}
               </p>
             ))}
@@ -2500,10 +3360,10 @@ export function TableProjection({
             {servanteQuestionTarget ? (
               <>
                 {roleArt("servante") && (
-                  <img draggable={false}
-                    src={roleArt("servante") ?? undefined}
+                  <SafeImage
+                    src={roleArt("servante") ?? ""}
                     alt="Portrait de la Servante Dévouée"
-                    decoding="async"
+                   
                     className="mx-auto mt-3 aspect-[3/4] w-16 rounded-[8px] border-2 border-[#e3c169] object-cover shadow-[0_12px_28px_rgba(0,0,0,0.7)] sm:w-20 tv:w-24"
                   />
                 )}
@@ -2511,7 +3371,7 @@ export function TableProjection({
                   {servanteQuestionTarget.name} est condamné.
                 </p>
                 <p className="font-display mt-1.5 text-[clamp(1.15rem,3.2vw,1.9rem)] italic leading-snug text-[#e9dfc6]">
-                  La Servante Dévouée prend-elle sa place ?
+                  La Servante Dévouée prend-elle sa place ?
                 </p>
                 <div className="mt-5 flex flex-col items-center justify-center gap-2.5 sm:flex-row tv:gap-3">
                   <button
@@ -2553,19 +3413,15 @@ export function TableProjection({
             ) : game.boucDesignationPending ? (
               <>
                 {roleArt("bouc_emissaire") && (
-                  <img draggable={false}
-                    src={roleArt("bouc_emissaire") ?? undefined}
+                  <SafeImage
+                    src={roleArt("bouc_emissaire") ?? ""}
                     alt="Portrait du Bouc Émissaire"
-                    decoding="async"
+                   
                     className="mx-auto mt-3 aspect-[3/4] w-16 rounded-[8px] border-2 border-[#e3c169] object-cover shadow-[0_12px_28px_rgba(0,0,0,0.7)] sm:w-20 tv:w-24"
                   />
                 )}
                 <p className="font-display mt-3 text-[clamp(1.6rem,4.6vw,2.9rem)] leading-tight text-[#f5edd6]">
                   Le Bouc Émissaire désigne un joueur
-                </p>
-                <p className="font-display mt-1.5 text-[clamp(1.05rem,2.8vw,1.6rem)] italic leading-snug text-[#e9dfc6]">
-                  En mourant, il choisit : ce joueur votera double au prochain vote, ou ne votera pas du tout.
-                  Touche sa maison ou son nom.
                 </p>
                 <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 tv:gap-3">
                   {votePlayers.map((p) => (
@@ -2598,7 +3454,7 @@ export function TableProjection({
                           boucDesignationPending: false,
                           journal: journal(
                             game,
-                            `Le Bouc Émissaire désigne ${nameOfPlayer(boucPickId)} : il votera double à ce vote.`,
+                            `Le Bouc Émissaire désigne ${nameOfPlayer(boucPickId)} : il votera double à ce vote.`,
                           ),
                         });
                         setBoucPickId(null);
@@ -2618,7 +3474,7 @@ export function TableProjection({
                           boucDesignationPending: false,
                           journal: journal(
                             game,
-                            `Le Bouc Émissaire désigne ${nameOfPlayer(boucPickId)} : il ne votera pas à ce vote.`,
+                            `Le Bouc Émissaire désigne ${nameOfPlayer(boucPickId)} : il ne votera pas à ce vote.`,
                           ),
                         });
                         setBoucPickId(null);
@@ -2633,46 +3489,40 @@ export function TableProjection({
             ) : (
               <>
                 <p className="font-display mt-1.5 text-[clamp(1.6rem,4.6vw,2.9rem)] leading-tight text-[#f5edd6]">
-                  Qui est éliminé ?
+                  Qui est éliminé ?
                 </p>
                 {game.crowTargetId && (
                   <p className="mt-2 text-[clamp(0.95rem,2.3vw,1.25rem)] leading-relaxed text-[#d9cdf5]">
-                    Le Corbeau a suspecté {nameOfPlayer(game.crowTargetId)} : sa carte est devant sa maison, il
-                    part avec 2 voix de plus contre lui.
+                    +2 voix contre {nameOfPlayer(game.crowTargetId)} (Corbeau).
                   </p>
                 )}
                 {game.noVoteIds.length > 0 && (
                   <p className="mt-2 text-[clamp(0.95rem,2.3vw,1.25rem)] leading-relaxed text-[#eec27a]">
-                    {game.noVoteIds.map((id) => nameOfPlayer(id)).join(", ")} ne vote pas à ce vote (désigné par
-                    le Bouc Émissaire).
+                    {game.noVoteIds.map((id) => nameOfPlayer(id)).join(", ")} ne vote pas.
                   </p>
                 )}
                 {game.doubleVoteId && (
                   <p className="mt-2 text-[clamp(0.95rem,2.3vw,1.25rem)] leading-relaxed text-[#eec27a]">
-                    {nameOfPlayer(game.doubleVoteId)} vote double à ce vote (désigné par le Bouc Émissaire).
+                    {nameOfPlayer(game.doubleVoteId)} vote double.
                   </p>
                 )}
                 {alivePlayers.some((p) => playerHasRolePower(game, p, "juge_begue")) && !game.judgeUsed && (
                   <div className="mt-4">
                     <button
                       type="button"
-                      aria-label="Vote supplémentaire : le Juge Bègue exige un second vote"
+                      aria-label="Vote supplémentaire : le Juge Bègue exige un second vote"
                       onClick={() => save({ ...game, judgeUsed: true, secondVotePending: true })}
                       className="font-display inline-flex min-h-11 items-center justify-center gap-2 rounded-full border border-[#e3c169]/70 bg-[#3a2c10]/85 px-6 py-2.5 text-[clamp(1.05rem,2.6vw,1.45rem)] leading-tight text-[#ffe9ad] transition hover:bg-[#4a3a14]/90 active:scale-[0.97] focus:outline-none focus:ring-4 focus:ring-[var(--accent)]"
                     >
                       <Plus aria-hidden className="h-5 w-5" />
                       Vote supplémentaire — le Juge Bègue fait son signe
                     </button>
-                    <p className="mt-2 text-[clamp(0.9rem,2.1vw,1.15rem)] text-[#c9bfa5]">
-                      Après cette élimination, un second vote suivra immédiatement et éliminera une personne de
-                      plus.
-                    </p>
                   </div>
                 )}
                 {game.secondVotePending && (
                   <div className="mt-3">
                     <p className="text-[clamp(0.95rem,2.3vw,1.25rem)] font-medium text-[#eec27a]">
-                      Le Juge Bègue a fait son signe : un second vote suivra celui-ci.
+                      Second vote après celui-ci (Juge Bègue).
                     </p>
                     <button
                       type="button"
@@ -2714,18 +3564,18 @@ export function TableProjection({
             role="status"
             aria-label={
               voteReveal.servanteSwap
-                ? `${voteReveal.title} : ${voteReveal.name} est condamné. La Servante Dévouée prend sa place. ${voteReveal.lines.join(" ")}`
+                ? `${voteReveal.title} : ${voteReveal.name} est condamné. La Servante Dévouée prend sa place. ${voteReveal.lines.join(" ")}`
                 : voteRevealRole
-                  ? `${voteReveal.title} : ${voteReveal.name} était ${voteRevealRole.name}. ${voteReveal.lines.join(" ")}`
-                  : `${voteReveal.title} : ${voteReveal.name} a été éliminé. ${voteReveal.lines.join(" ")}`
+                  ? `${voteReveal.title} : ${voteReveal.name} était ${voteRevealRole.name}. ${voteReveal.lines.join(" ")}`
+                  : `${voteReveal.title} : ${voteReveal.name} a été éliminé. ${voteReveal.lines.join(" ")}`
             }
             className="rise-in pointer-events-auto flex max-h-full w-full max-w-xl items-center gap-5 overflow-y-auto rounded-2xl border border-[#c9a24b]/55 bg-black/68 px-6 py-6 shadow-[0_24px_70px_rgba(0,0,0,0.7)] backdrop-blur-[3px] tv:max-w-2xl"
           >
             {voteRevealArt && (voteRevealRole || voteReveal.servanteSwap) && (
-              <img draggable={false}
+              <SafeImage
                 src={voteRevealArt}
                 alt={voteReveal.servanteSwap ? "Portrait de la Servante Dévouée" : `Portrait de ${voteRevealRole?.name}`}
-                decoding="async"
+               
                 className="aspect-[3/4] w-24 shrink-0 rounded-[10px] border-2 border-[#e3c169] object-cover shadow-[0_16px_36px_rgba(0,0,0,0.75)] sm:w-32 tv:w-36"
               />
             )}
@@ -2764,8 +3614,8 @@ export function TableProjection({
             role="status"
             aria-label={
               game.night.foxLostPower
-                ? `Aucun loup à côté de ${nameOfPlayer(game.night.foxTargetId)} : le Renard perd son pouvoir`
-                : `Un loup rôde à côté de ${nameOfPlayer(game.night.foxTargetId)} : le Renard garde son pouvoir`
+                ? `Aucun loup à côté de ${nameOfPlayer(game.night.foxTargetId)} : le Renard perd son pouvoir`
+                : `Un loup rôde à côté de ${nameOfPlayer(game.night.foxTargetId)} : le Renard garde son pouvoir`
             }
             className="rise-in flex flex-col items-center text-center"
           >
@@ -2804,8 +3654,7 @@ export function TableProjection({
                 </p>
                 {game.voleurCards.length < 2 ? (
                   <p className="font-display mt-2 max-w-md text-[clamp(1.1rem,2.8vw,1.6rem)] leading-snug text-[#f5edd6]">
-                    Les deux cartes du centre ne sont pas encore connues de l'application : saisis-les sur le
-                    téléphone du narrateur, ou mène l'échange en physique puis « Suivant ».
+                    Cartes du centre inconnues : à saisir sur le téléphone du narrateur.
                   </p>
                 ) : sealedNote || game.journal.some((e) => e.round === game.round && e.text.includes("(Voleur) garde sa carte")) ? (
                   <p className="font-display mt-2 text-[clamp(1.3rem,3.6vw,2.2rem)] leading-tight text-[#f5edd6]">
@@ -2816,13 +3665,11 @@ export function TableProjection({
                     <p className="font-display mt-1.5 text-[clamp(1.3rem,3.6vw,2.2rem)] leading-tight text-[#f5edd6]">
                       Les deux cartes du centre
                     </p>
-                    <p className="mt-1 text-[clamp(0.95rem,2.3vw,1.25rem)] text-[#e9dfc6]">
-                      {stepKey === "voleur_emprunt"
-                        ? "Le Comédien a emprunté le Voleur : touche la carte qu'il prend, il endosse son rôle pour de bon."
-                        : "Touche la carte que le Voleur prend : il endosse son rôle et son pouvoir."}
-                      {game.voleurCards.every((c) => ROLE_MAP[c]?.camp === "loups") &&
-                        " Les deux cartes sont des Loups-Garous : l'échange est obligatoire."}
-                    </p>
+                    {game.voleurCards.every((c) => ROLE_MAP[c]?.camp === "loups") && (
+                      <p className="mt-1 text-[clamp(0.95rem,2.3vw,1.25rem)] text-[#eec27a]">
+                        Les deux cartes sont des Loups-Garous : l’échange est obligatoire.
+                      </p>
+                    )}
                     <div className="mt-4 flex items-start justify-center gap-4">
                       {game.voleurCards.map((cardId, i) => (
                         <CentreRoleCard
@@ -2864,17 +3711,12 @@ export function TableProjection({
                 {game.comedienPlayedRound === game.round ? (
                   <p className="font-display mt-2 max-w-lg text-[clamp(1.2rem,3.2vw,1.9rem)] leading-snug text-[#f5edd6]">
                     {sealedNote ??
-                      `Il a déjà joué une carte cette nuit${game.comedienBorrowedRoleId ? ` : ${ROLE_MAP[game.comedienBorrowedRoleId]?.name ?? ""}. ${comedienBorrowNote(game, game.comedienBorrowedRoleId)}` : ""}`}
+                      `Il a déjà joué une carte cette nuit${game.comedienBorrowedRoleId ? ` : ${ROLE_MAP[game.comedienBorrowedRoleId]?.name ?? ""}.` : "."}`}
                   </p>
                 ) : (
                   <>
                     <p className="font-display mt-1.5 text-[clamp(1.3rem,3.6vw,2.2rem)] leading-tight text-[#f5edd6]">
                       Les cartes du centre
-                    </p>
-                    <p className="mt-1 text-[clamp(0.95rem,2.3vw,1.25rem)] text-[#e9dfc6]">
-                      Touche le rôle dont le Comédien emprunte le pouvoir jusqu'à la nuit suivante : il sera rappelé
-                      à l'appel de ce rôle même si le vrai rôle est absent ou mort, et si le vrai rôle est en vie,
-                      ils partageront un seul pouvoir. La carte sera retirée pour les nuits suivantes.
                     </p>
                     <div className="mt-4 flex flex-wrap items-start justify-center gap-4">
                       {game.comedienCards.map((cardId) => (
@@ -2894,15 +3736,12 @@ export function TableProjection({
                               ),
                             });
                             setSealedNote(
-                              `Il emprunte : ${ROLE_MAP[cardId]?.name ?? cardId}. ${comedienBorrowNote(game, cardId)}`,
+                              `Il emprunte : ${ROLE_MAP[cardId]?.name ?? cardId}.`,
                             );
                           }}
                         />
                       ))}
                     </div>
-                    <p className="mt-3 text-[clamp(0.9rem,2.1vw,1.15rem)] text-[#c9bfa5]">
-                      S'il ne joue aucune carte ce soir, « Suivant ».
-                    </p>
                   </>
                 )}
               </div>
@@ -2923,13 +3762,13 @@ export function TableProjection({
               // désigner (ou changer, ou annuler) son Spirite.
               if (cardChosen) {
                 return (
-                  <div className="pointer-events-none absolute inset-x-0 bottom-16 z-[47] flex justify-center px-4 tv:bottom-24">
+                  <div className="pointer-events-none absolute inset-x-0 bottom-safe-offset-16 z-[47] flex justify-center px-safe-offset-4 tv:bottom-24">
                     <p
                       role="status"
                       className="rise-in font-display max-w-xl rounded-full border border-[#c9a24b]/55 bg-black/72 px-6 py-3 text-center text-[clamp(1.05rem,2.8vw,1.55rem)] leading-tight text-[#f5edd6] shadow-[0_18px_44px_rgba(0,0,0,0.7)] backdrop-blur-[3px]"
                     >
                       {sealedNote ??
-                        "La Gitane a choisi sa carte : elle se rendort, le reste se passe en vrai."}
+                        "La Gitane a choisi sa carte."}
                     </p>
                   </div>
                 );
@@ -2945,12 +3784,7 @@ export function TableProjection({
                       La Gitane
                     </p>
                     <p className="font-display mt-1.5 text-[clamp(1.3rem,3.6vw,2.2rem)] leading-tight text-[#f5edd6]">
-                      Quelle carte choisit-elle ?
-                    </p>
-                    <p className="mt-1 text-[clamp(0.95rem,2.3vw,1.25rem)] text-[#e9dfc6]">
-                      La carte choisie est retirée : la nuit suivante, il ne restera que les autres. Une
-                      seule carte par nuit, même si le Comédien a emprunté la Gitane. Elle peut aussi
-                      désigner un Spirite en touchant sa maison.
+                      Quelle carte choisit-elle ?
                     </p>
                     <div className="mt-4 flex flex-wrap items-center justify-center gap-3.5">
                       {gitaneCardsOf(game).map((n) => (
@@ -2967,7 +3801,7 @@ export function TableProjection({
                               journal: journal(game, `La Gitane choisit sa carte ${n}.`),
                             });
                             setSealedNote(
-                              `Carte ${n} choisie : la Gitane se rendort, le reste se passe en vrai.`,
+                              `Carte ${n} choisie.`,
                             );
                           }}
                           className="font-display pointer-events-auto flex h-[clamp(92px,16vmin,148px)] w-[clamp(68px,12vmin,110px)] items-center justify-center rounded-[12px] border-2 border-[#e3c169] bg-[#1d1836] text-[clamp(2.2rem,6vmin,3.8rem)] text-[#ffe9ad] shadow-[0_20px_44px_rgba(0,0,0,0.8)] transition hover:scale-[1.04] active:scale-[0.98] focus:outline-none focus:ring-4 focus:ring-[var(--accent)]"
@@ -2995,12 +3829,7 @@ export function TableProjection({
                 ) : (
                   <>
                     <p className="font-display mt-1.5 text-[clamp(1.3rem,3.6vw,2.2rem)] leading-tight text-[#f5edd6]">
-                      Loup ou villageois ?
-                    </p>
-                    <p className="mt-1 max-w-lg text-[clamp(0.95rem,2.3vw,1.25rem)] text-[#e9dfc6]">
-                      {stepKey === "chien_loup_emprunt"
-                        ? "Son choix est définitif : loup, le Comédien devient Loup-Garou pour de bon et rejoint la meute dès cette nuit ; villageois, il reste Comédien."
-                        : "Son choix est définitif : loup, il se réveillera chaque nuit avec la meute ; villageois, il ne se réveillera plus."}
+                      Loup ou villageois ?
                     </p>
                     <div className="mt-4 flex items-start justify-center gap-4">
                       <CentreRoleCard
@@ -3060,7 +3889,7 @@ export function TableProjection({
           Comédien) : confirmation discrète, « Suivant » amène le temps
           « personne dehors ». */}
       {!placing && !voteReveal && vanished && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-20 z-[47] flex justify-center px-4 tv:bottom-28">
+        <div className="pointer-events-none absolute inset-x-0 bottom-safe-offset-20 z-[47] flex justify-center px-safe-offset-4 tv:bottom-28">
           <p
             role="status"
             className="rise-in font-display max-w-xl rounded-full border border-[#c9a24b]/55 bg-black/72 px-6 py-3 text-center text-[clamp(1.1rem,2.8vw,1.6rem)] leading-tight text-[#f5edd6] shadow-[0_18px_44px_rgba(0,0,0,0.7)] backdrop-blur-[3px]"
@@ -3073,24 +3902,21 @@ export function TableProjection({
       {/* La Sorcière : elle sait qui est mort (son nom, pas son rôle),
           boutons Vie et Mort, une seule potion de chaque. */}
       {save && !placing && !voteReveal && game.phase === "night" && !emptyBeat && !vanished && stepKey === "sorciere" && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-16 z-[47] flex justify-center px-3 tv:bottom-24">
+        <div className="pointer-events-none absolute inset-x-0 bottom-safe-offset-16 z-[47] flex justify-center px-safe-offset-3 tv:bottom-24">
           <div className="rise-in pointer-events-auto w-full max-w-2xl rounded-2xl border border-[#c9a24b]/50 bg-black/70 px-6 py-5 text-center shadow-[0_24px_70px_rgba(0,0,0,0.7)] backdrop-blur-[3px]">
             <p className="font-sc text-[clamp(0.8rem,1.9vw,1.05rem)] uppercase tracking-[0.28em] text-[#e9d9a8]">
-              La Sorcière
+              {witchPoisonMode ? "Potion de mort" : "La Sorcière"}
             </p>
             <p className="font-display mt-1.5 text-[clamp(1.25rem,3.4vw,2rem)] leading-tight text-[#f5edd6]">
               {game.night.wolfVictimId
                 ? `${nameOfPlayer(game.night.wolfVictimId)} a été dévoré cette nuit.`
-                : "Personne n'a été dévoré cette nuit."}
+                : "Personne n’a été dévoré cette nuit."}
               {game.night.gmlVictimId &&
                 game.night.gmlVictimId !== game.night.wolfVictimId &&
                 ` Et ${nameOfPlayer(game.night.gmlVictimId)} aussi, par le Grand Méchant Loup.`}
             </p>
             {witchPoisonMode ? (
               <>
-                <p className="mt-2 text-[clamp(1rem,2.5vw,1.35rem)] text-[#e9dfc6]">
-                  Potion de mort : touche la maison du personnage à empoisonner.
-                </p>
                 <button
                   type="button"
                   onClick={() => setWitchPoisonMode(false)}
@@ -3118,7 +3944,7 @@ export function TableProjection({
                         key={victimId}
                         type="button"
                         disabled={game.witchLifeUsed || Boolean(wasted) || poisoned}
-                        aria-label={`Potion de vie : ressusciter ${nameOfPlayer(victimId)}`}
+                        aria-label={`Potion de vie : ressusciter ${nameOfPlayer(victimId)}`}
                         onClick={() =>
                           save({
                             ...game,
@@ -3135,7 +3961,7 @@ export function TableProjection({
                         {game.witchLifeUsed
                           ? "Vie — potion déjà utilisée"
                           : selected
-                            ? `Vie : ${nameOfPlayer(victimId)} ressuscitera`
+                            ? `Vie : ${nameOfPlayer(victimId)} ressuscitera`
                             : `Vie — ressusciter ${nameOfPlayer(victimId)}`}
                       </button>
                     );
@@ -3143,7 +3969,7 @@ export function TableProjection({
                 <button
                   type="button"
                   disabled={game.witchDeathUsed}
-                  aria-label="Potion de mort : choisir un personnage à empoisonner"
+                  aria-label="Potion de mort : choisir un personnage à empoisonner"
                   onClick={() => setWitchPoisonMode(true)}
                   className="font-display inline-flex min-h-11 items-center justify-center gap-2 rounded-full border border-[#e88a80]/70 bg-[#4a140f]/85 px-6 py-2.5 text-[clamp(1.05rem,2.6vw,1.45rem)] leading-tight text-[#f6d2cc] transition enabled:hover:bg-[#5d1a12]/90 enabled:active:scale-[0.97] disabled:opacity-40 focus:outline-none focus:ring-4 focus:ring-[var(--accent)]"
                 >
@@ -3151,53 +3977,51 @@ export function TableProjection({
                   {game.witchDeathUsed
                     ? "Mort — potion déjà utilisée"
                     : game.night.witchPoisonId
-                      ? `Mort : ${nameOfPlayer(game.night.witchPoisonId)} mourra`
+                      ? `Mort : ${nameOfPlayer(game.night.witchPoisonId)} mourra`
                       : "Mort — empoisonner un personnage"}
                 </button>
               </div>
             )}
-            {!witchPoisonMode && (
-              <p className="mt-3 text-[clamp(0.9rem,2.1vw,1.15rem)] leading-relaxed text-[#c9bfa5]">
-                Une seule potion de chaque dans la partie.
-                {borrowedStepNote ? ` ${borrowedStepNote}` : ""}
-                {[...new Set([game.night.wolfVictimId, game.night.gmlVictimId])]
-                  .filter((id): id is string => Boolean(id))
-                  .map((victimId) => {
-                    const wasted = witchSaveWastedReason(game, victimId);
-                    return wasted ? ` ${nameOfPlayer(victimId)} survivrait sans la potion de vie : ${wasted}.` : "";
-                  })
-                  .join("")}
-                {game.night.witchPoisonId &&
-                  ` Touche « Mort » pour changer de cible, ou la maison d'un autre personnage.`}
-              </p>
-            )}
+            {!witchPoisonMode &&
+              [...new Set([game.night.wolfVictimId, game.night.gmlVictimId])]
+                .filter((id): id is string => Boolean(id))
+                .some((victimId) => witchSaveWastedReason(game, victimId) !== null) && (
+                <p className="mt-3 text-[clamp(0.9rem,2.1vw,1.15rem)] leading-relaxed text-[#eec27a]">
+                  {[...new Set([game.night.wolfVictimId, game.night.gmlVictimId])]
+                    .filter((id): id is string => Boolean(id))
+                    .map((victimId) => {
+                      const wasted = witchSaveWastedReason(game, victimId);
+                      return wasted ? `${nameOfPlayer(victimId)} survivrait sans la potion de vie : ${wasted}.` : "";
+                    })
+                    .filter(Boolean)
+                    .join(" ")}
+                </p>
+              )}
           </div>
         </div>
       )}
 
       {/* L'Infect Père des Loups : infecter ou non, pas obligatoire. */}
       {save && !placing && !voteReveal && game.phase === "night" && !emptyBeat && !vanished && stepKey === "infect" && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-16 z-[47] flex justify-center px-3 tv:bottom-24">
+        <div className="pointer-events-none absolute inset-x-0 bottom-safe-offset-16 z-[47] flex justify-center px-safe-offset-3 tv:bottom-24">
           <div className="rise-in pointer-events-auto w-full max-w-2xl rounded-2xl border border-[#c9a24b]/50 bg-black/70 px-6 py-5 text-center shadow-[0_24px_70px_rgba(0,0,0,0.7)] backdrop-blur-[3px]">
             <p className="font-sc text-[clamp(0.8rem,1.9vw,1.05rem)] uppercase tracking-[0.28em] text-[#e9d9a8]">
-              L'Infect Père des Loups
+              L’Infect Père des Loups
             </p>
             <p className="font-display mt-1.5 text-[clamp(1.25rem,3.4vw,2rem)] leading-tight text-[#f5edd6]">
               {game.night.wolfVictimId
-                ? `Infecter ${nameOfPlayer(game.night.wolfVictimId)} au lieu de le dévorer ?`
+                ? `Infecter ${nameOfPlayer(game.night.wolfVictimId)} au lieu de le dévorer ?`
                 : "Aucune victime désignée par les loups cette nuit."}
             </p>
-            <p className="mt-1.5 text-[clamp(0.95rem,2.3vw,1.25rem)] leading-relaxed text-[#e9dfc6]">
-              Une seule fois dans la partie, et pas obligatoire : infecté, il ne meurt pas — il devient loup et se
-              réveillera avec la meute la nuit prochaine.
-              {game.night.wolfVictimId &&
-                (() => {
-                  const victim = game.players.find((p) => p.id === game.night.wolfVictimId);
-                  return victim && playerHasRolePower(game, victim, "ancien") && !game.ancienSurvived
-                    ? " Infection impossible : la victime est l'Ancien, à sa première morsure."
-                    : "";
-                })()}
-            </p>
+            {game.night.wolfVictimId &&
+              (() => {
+                const victim = game.players.find((p) => p.id === game.night.wolfVictimId);
+                return victim && playerHasRolePower(game, victim, "ancien") && !game.ancienSurvived ? (
+                  <p className="mt-1.5 text-[clamp(0.95rem,2.3vw,1.25rem)] leading-relaxed text-[#eec27a]">
+                    Infection impossible : la victime est l’Ancien, à sa première morsure.
+                  </p>
+                ) : null;
+              })()}
             <div className="mt-4 flex flex-col items-center justify-center gap-2.5 sm:flex-row tv:gap-3">
               <button
                 type="button"
@@ -3222,68 +4046,10 @@ export function TableProjection({
                   ? `${nameOfPlayer(game.night.wolfVictimId)} sera infecté`
                   : "Infecter la victime"}
               </button>
-              <span className="text-[clamp(0.9rem,2.1vw,1.15rem)] text-[#c9bfa5]">
-                Sinon, « Suivant » : la victime sera dévorée.
-              </span>
             </div>
           </div>
         </div>
       )}
-
-      {/* Le texte explicatif du moment, en haut à gauche, juste sous le
-          bouton « Placer les joueurs » : ce qu'on touche, et où. Le
-          vote a déjà son panneau, les cartes du centre et les
-          panneaux Sorcière / Infect portent leur propre texte. La
-          Gitane, elle, garde son indice ici : c'est lui qui dit qu'on
-          peut toucher une maison pour désigner le Spirite. */}
-      {!placing &&
-        !voteReveal &&
-        game.phase !== "day_vote" &&
-        stepKey !== "voleur" &&
-        stepKey !== "voleur_emprunt" &&
-        stepKey !== "comedien" &&
-        stepKey !== "chien_loup" &&
-        stepKey !== "chien_loup_emprunt" &&
-        stepKey !== "sorciere" &&
-        stepKey !== "infect" &&
-        (houseAction?.hint ||
-          pyromaneBurnedHint ||
-          (game.phase === "night" && !emptyBeat && !vanished && stepKey
-            ? {
-                juge_begue:
-                  "Le Juge Bègue montre son signe secret au narrateur. Au vote, le bouton « Vote supplémentaire » déclenchera son second vote — un seul second vote, commun au vrai Juge et au Comédien-Juge.",
-                emprunt_passif: borrowedStepNote ?? "Le Comédien a emprunté un pouvoir passif, valable jusqu'à la nuit suivante.",
-                deux_soeurs: siblingHint("deux_soeurs"),
-                trois_freres: siblingHint("trois_freres"),
-                amoureux: "Les amoureux se découvrent du regard, en silence.",
-                charmes: "Les joueurs charmés se réveillent et se reconnaissent, en silence.",
-              }[stepKey]
-            : undefined)) && (
-          <p
-            role="status"
-            // Quand une annonce tient le haut de la table (succession du
-            // Maire, tir du Chasseur…), le texte se resserre en colonne
-            // étroite à gauche pour ne jamais couvrir son titre centré.
-            className={`pointer-events-none absolute left-3 top-safe-offset-14 z-[47] rounded-2xl border border-[#ece1c6]/20 bg-black/55 px-4 py-2.5 text-left text-[clamp(0.85rem,2vw,1.05rem)] leading-snug text-[#f5edd6] backdrop-blur tv:left-12 tv:top-24 ${
-              announcement || winner
-                ? "max-w-[12rem] tv:max-w-[12.5rem]"
-                : "max-w-[min(34rem,calc(100vw-1.5rem))]"
-            }`}
-          >
-            {borrowedStepNote && stepKey !== "emprunt_passif" && houseAction?.hint
-              ? `${borrowedStepNote} ${houseAction.hint}`
-              : (houseAction?.hint ?? pyromaneBurnedHint ??
-              {
-                juge_begue:
-                  "Le Juge Bègue montre son signe secret au narrateur. Au vote, le bouton « Vote supplémentaire » déclenchera son second vote — un seul second vote, commun au vrai Juge et au Comédien-Juge.",
-                emprunt_passif: borrowedStepNote ?? "Le Comédien a emprunté un pouvoir passif, valable jusqu'à la nuit suivante.",
-                deux_soeurs: siblingHint("deux_soeurs"),
-                trois_freres: siblingHint("trois_freres"),
-                amoureux: "Les amoureux se découvrent du regard, en silence.",
-                charmes: "Les joueurs charmés se réveillent et se reconnaissent, en silence.",
-              }[stepKey ?? ""])}
-          </p>
-        )}
 
       {/* Bouton de placement : il ne change pas d'écran, il rend les
           maisons touchables sur ce même village. « Terminé » prend sa
@@ -3295,7 +4061,7 @@ export function TableProjection({
             setSelectedHouseId(null);
             setPlacing(true);
           }}
-          className="absolute left-3 top-safe-offset-3 z-50 flex items-center gap-1.5 rounded-full border border-[#ece1c6]/20 bg-black/35 px-3 py-1.5 text-[13px] text-[#ece1c6]/75 backdrop-blur transition hover:bg-black/60 hover:text-[#ece1c6] focus:outline-none focus:ring-4 focus:ring-[var(--accent)] tv:left-12 tv:top-8 tv:px-5 tv:py-2.5 tv:text-base"
+          className="absolute left-safe-offset-3 top-safe-offset-3 z-50 flex items-center gap-1.5 rounded-full border border-[#ece1c6]/25 bg-black/60 px-3 py-1.5 text-[13px] text-[#ece1c6] backdrop-blur transition hover:bg-black/80 focus:outline-none focus:ring-4 focus:ring-[var(--accent)] tv:left-12 tv:top-8 tv:px-5 tv:py-2.5 tv:text-base"
         >
           <Move size={15} aria-hidden />
           Placer les joueurs
@@ -3303,7 +4069,7 @@ export function TableProjection({
       )}
       {save && placing && (
         <>
-          <div className="absolute left-3 top-safe-offset-3 z-50 flex items-center gap-2 tv:left-12 tv:top-8">
+          <div className="absolute left-safe-offset-3 top-safe-offset-3 z-50 flex items-center gap-2 tv:left-12 tv:top-8">
             <button
               type="button"
               autoFocus={initialPlacing}
@@ -3326,17 +4092,14 @@ export function TableProjection({
               </button>
             )}
           </div>
-          <p
-            role="status"
-            aria-live="polite"
-            className="pointer-events-none absolute left-1/2 top-16 z-[55] w-max max-w-[92vw] -translate-x-1/2 rounded-full border border-[#c9a24b]/50 bg-black/70 px-4 py-2 text-center text-[13px] leading-snug text-[#f5edd6] shadow-[0_10px_30px_rgba(0,0,0,0.55)] backdrop-blur sm:text-sm tv:top-24"
-          >
-            {count === 0
-              ? "Ajoute d'abord les joueurs depuis le téléphone du narrateur."
-              : selectedPlayer
-                ? `Maison de ${selectedPlayer.name} sélectionnée : glisse-la à sa place, ou touche la table où la poser.`
-                : "Touche une maison pour la sélectionner, puis glisse-la à sa place."}
-          </p>
+          {count === 0 && (
+            <p
+              role="status"
+              className="pointer-events-none absolute left-1/2 top-safe-offset-16 z-[55] w-max max-w-[92vw] -translate-x-1/2 rounded-full border border-[#c9a24b]/50 bg-black/70 px-4 py-2 text-center text-[13px] leading-snug text-[#f5edd6] shadow-[0_10px_30px_rgba(0,0,0,0.55)] backdrop-blur sm:text-sm tv:top-24"
+            >
+              Ajoute d’abord les joueurs depuis le téléphone du narrateur.
+            </p>
+          )}
         </>
       )}
 
@@ -3347,20 +4110,22 @@ export function TableProjection({
           suivant ; au vote, il masque le rôle affiché ou franchit le
           vote sans rien enregistrer. */}
       {!placing && (
-        <div className="absolute bottom-safe-offset-3 right-3 z-50 flex max-w-[calc(100vw-1.5rem)] items-center gap-2 tv:bottom-8 tv:right-12">
+        <div className="absolute bottom-safe-offset-3 right-safe-offset-3 z-50 flex max-w-[calc(100vw-1.5rem)] items-center gap-2 tv:bottom-8 tv:right-12">
           <p
             role="status"
-            aria-label={`Où on en est dans la partie : ${beatLabel}`}
+            aria-label={`Où on en est dans la partie : ${beatLabel}`}
             title={beatLabel}
-            className="font-sc min-w-0 max-w-[68vw] truncate rounded-full border border-[#ece1c6]/20 bg-black/35 px-3 py-1.5 text-[13px] text-[#ece1c6]/85 backdrop-blur tv:max-w-none tv:px-5 tv:py-2.5 tv:text-base"
+            className="font-sc min-w-0 max-w-[68vw] truncate rounded-full border border-[#ece1c6]/25 bg-black/60 px-3 py-1.5 text-[13px] text-[#ece1c6] backdrop-blur tv:max-w-none tv:px-5 tv:py-2.5 tv:text-base"
           >
             {beatLabel}
           </p>
           {canAdvance && save && (
             <button
               type="button"
+              data-no-click-sound=""
               autoFocus={spaceTarget === "tv"}
               onClick={() => {
+                if (publicScreen) tableSfx.play("ui-next");
                 // « Suivant » est fixe en bas à droite d'un temps à
                 // l'autre : un double-toucher ne doit pas sauter le
                 // temps « personne dehors » (le rôle suivant sortirait
@@ -3370,7 +4135,7 @@ export function TableProjection({
                 const next = advanceTableBeat(game);
                 if (next) save(next);
               }}
-              className="flex shrink-0 items-center gap-1 rounded-full border border-[#ece1c6]/20 bg-black/35 px-3 py-1.5 text-[13px] text-[#ece1c6]/75 backdrop-blur transition hover:bg-black/60 hover:text-[#ece1c6] focus:outline-none focus:ring-4 focus:ring-[var(--accent)] tv:px-5 tv:py-2.5 tv:text-base"
+              className="flex shrink-0 items-center gap-1 rounded-full border border-[#ece1c6]/25 bg-black/60 px-3 py-1.5 text-[13px] text-[#ece1c6] backdrop-blur transition hover:bg-black/80 focus:outline-none focus:ring-4 focus:ring-[var(--accent)] tv:px-5 tv:py-2.5 tv:text-base"
             >
               Suivant
               <ChevronRight size={15} aria-hidden />
@@ -3397,7 +4162,7 @@ export function TableProjection({
               className="btn-primary flex shrink-0 items-center gap-1.5 rounded-full px-4 py-2 text-[13px] font-semibold transition active:scale-[0.97] focus:outline-none focus:ring-4 focus:ring-[var(--accent)] tv:px-6 tv:py-3 tv:text-base"
             >
               <RotateCcw size={15} aria-hidden />
-              {confirmRestart ? "Confirmer : recommencer ?" : "Recommencer la partie"}
+              {confirmRestart ? "Confirmer : recommencer ?" : "Recommencer la partie"}
             </button>
           )}
         </div>

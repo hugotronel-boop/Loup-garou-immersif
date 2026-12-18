@@ -1,0 +1,59 @@
+Sons de la projection sur table — provenance et licences
+==========================================================
+
+Ces fichiers sont des extraits découpés, fondus et normalisés
+(loudnorm, MP3 96 kbit/s) d'enregistrements libres. Aucune attribution
+n'est exigée par leurs licences ; elle est donnée ici par gratitude.
+
+BigSoundBank / LaSonotheque — Joseph Sardin et contributeurs
+-------------------------------------------------------------
+Licence CC0 (domaine public) : usage commercial, modification et
+redistribution autorisés, attribution non requise.
+https://bigsoundbank.com/
+
+  birds-loop.mp3    n° 0935  Birds Waking #2
+  night-loop.mp3    n° 1880  Campaign at Night #4 (grillons)
+  owl.mp3           n° 3459  Tawny Owl #3
+  rooster.mp3       n° 0474  Song of a Rooster
+  church-bell.mp3   n° 0135  Church Bell
+  bronze-bell.mp3   n° 2703  Bronze Bell #1 (Pierre Sibanarco)
+  door-creak.mp3    n° 0306  Long Creaking Door
+  footsteps.mp3     n° 1117  Footsteps on Gravels #2
+  applause.mp3      n° 0019  Applause: 150 People
+  murmur.mp3        n° 0684  Walla Group: Average Discussions
+  rifle.mp3         n° 2854  Rifle: Shot #2
+  crow.mp3          n° 2764  Crow #1
+  crows.mp3         n° 0956  Crows #2
+  sheep.mp3         n° 2344  Sheep #2
+  goat.mp3          n° 1380  Goat #1
+  drum-roll.mp3     n° 2402  Drum Roll
+  potion-pot.mp3    n° 0491  Big Broth in a Pot
+  chimes.mp3        n° 2080  Chimes
+  ghost-flute.mp3   n° 2055  Ghost on the Flute #2
+  dog-growl.mp3     n° 0682  Barking of a Spitz
+  dog-bark.mp3      n° 0916  Barking Dog #1
+  arrow-whoosh.mp3  n° 1801  Whoosh #8
+  gavel.mp3         n° 0005  Nail and Hammer #1
+  glass-clink.mp3   n° 1335  Cheers, Champagne Flute #1
+  chain.mp3         n° 0359  Heavy Chain
+
+Wikimedia Commons — domaine public
+----------------------------------
+  wolf-howl.mp3     extrait de « Wolf howls.ogg » (chœur de meute)
+  wolf-pack.mp3     extrait de « Wolf howls.ogg » (chœur de meute)
+  Source : U.S. Fish and Wildlife Service, domaine public (PD-USGov-FWS).
+  https://commons.wikimedia.org/wiki/File:Wolf_howls.ogg
+
+Freesound — CC0
+---------------
+  wolf-single.mp3   un loup solitaire qui hurle (une seule voix)
+  Extrait de « Cooper Creek 20160313_014852 solitary wolf howl very
+  clear.wav » par betchkal, licence Creative Commons 0 : usage
+  commercial, modification et redistribution autorisés, attribution
+  non requise. Découpé (phrase de 29,05 s à 37,65 s), fondu de sortie
+  et normalisé au niveau des hurlements de meute.
+  https://freesound.org/people/betchkal/sounds/500646/
+
+Le reste des sons de la table (cristal de la Voyante, harpe de Cupidon,
+flûte du Joueur de Flûte, fanfare du Maire, cartes, clics bois/papier…)
+est synthétisé en WebAudio dans client/src/tableSfx.ts, sans fichier.

@@ -2,8 +2,60 @@
 // SVG mark (no emoji), drawn on a 24×24 grid with a single 1.5 stroke so the
 // whole set reads as one family of woodcut pictograms.
 
+import { useEffect, useRef, useState } from "react";
 import type { Camp } from "./game";
 import { roleArt } from "./roleArt";
+
+/**
+ * Une image peinte du livre de contes, qui ne montre jamais ni icône
+ * d'image cassée ni texte alternatif en pleine page si le fichier
+ * échoue à charger (absent, corrompu, réseau coupé au premier
+ * chargement) : elle s'efface en gardant exactement ses dimensions —
+ * aucun saut de mise en page — et le fond ou le médaillon posé
+ * derrière par l'appelant prend le relais. Le texte alternatif reste
+ * dans l'arbre d'accessibilité (opacité, pas display:none) : un
+ * lecteur d'écran garde la description publique du décor. Sur les
+ * surfaces publiques, les appelants gardent des alt vides ou
+ * génériques là où un rôle doit rester caché, comme avant.
+ */
+export function SafeImage({
+  src,
+  alt,
+  className = "",
+  loading,
+  fetchPriority,
+}: {
+  src: string;
+  alt: string;
+  className?: string;
+  loading?: "lazy" | "eager";
+  fetchPriority?: "high" | "low" | "auto";
+}) {
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  // Une image déjà en échec dans le cache du navigateur peut ne
+  // jamais redéclencher onError : on vérifie l'état réel au montage
+  // et à chaque changement de source.
+  useEffect(() => {
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth === 0) setFailedSrc(src);
+  }, [src]);
+  const failed = failedSrc === src;
+  return (
+    <img
+      ref={imgRef}
+      draggable={false}
+      src={src}
+      alt={alt}
+      loading={loading}
+      fetchPriority={fetchPriority}
+      decoding="async"
+      onError={() => setFailedSrc(src)}
+      onLoad={() => setFailedSrc((prev) => (prev === src ? null : prev))}
+      className={`${className}${failed ? " opacity-0" : ""}`}
+    />
+  );
+}
 
 type P = { d: string; fill?: boolean };
 
@@ -319,9 +371,14 @@ export function RolePortrait({
   }
   return (
     <span
-      className={`role-portrait relative inline-block shrink-0 overflow-hidden border-2 shadow-[0_10px_24px_-10px_rgba(0,0,0,0.8),inset_0_0_0_2px_rgba(227,193,105,0.35)] ${dims} ${CAMP_FRAME[camp]} ${dimmed ? "opacity-45 saturate-50" : ""} ${className}`}
+      className={`role-portrait relative inline-block shrink-0 overflow-hidden border-2 bg-[#1d1836] shadow-[0_10px_24px_-10px_rgba(0,0,0,0.8),inset_0_0_0_2px_rgba(227,193,105,0.35)] ${dims} ${CAMP_FRAME[camp]} ${dimmed ? "opacity-45 saturate-50" : ""} ${className}`}
     >
-      <img draggable={false} src={art} alt="" className="h-full w-full object-cover" loading="lazy" decoding="async" />
+      {/* Le médaillon gravé attend derrière le portrait : si l'image
+          échoue à charger, il paraît à sa place, dans le même cadre. */}
+      <span aria-hidden className="absolute inset-0 flex items-center justify-center">
+        <RoleMedallion roleId={roleId} camp={camp} size={size === "thumb" ? "sm" : "lg"} dimmed={dimmed} />
+      </span>
+      <SafeImage src={art} alt="" className="relative h-full w-full object-cover" loading="lazy" />
     </span>
   );
 }
