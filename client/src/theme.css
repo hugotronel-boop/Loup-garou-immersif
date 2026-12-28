@@ -1,61 +1,7 @@
-/* Self-hosted typefaces (OFL-licensed woff2, latin subsets) — the storybook
-   typography must never depend on a network fetch. */
-@font-face {
-  font-family: "IM Fell English";
-  src: url("./assets/fonts/im-fell-english-400.woff2") format("woff2");
-  font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: "IM Fell English";
-  src: url("./assets/fonts/im-fell-english-400-italic.woff2") format("woff2");
-  font-weight: 400;
-  font-style: italic;
-  font-display: swap;
-}
-@font-face {
-  font-family: "IM Fell English SC";
-  src: url("./assets/fonts/im-fell-english-sc-400.woff2") format("woff2");
-  font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Spectral";
-  src: url("./assets/fonts/spectral-400.woff2") format("woff2");
-  font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Spectral";
-  src: url("./assets/fonts/spectral-500.woff2") format("woff2");
-  font-weight: 500;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Spectral";
-  src: url("./assets/fonts/spectral-600.woff2") format("woff2");
-  font-weight: 600;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Spectral";
-  src: url("./assets/fonts/spectral-400-italic.woff2") format("woff2");
-  font-weight: 400;
-  font-style: italic;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Spectral";
-  src: url("./assets/fonts/spectral-500-italic.woff2") format("woff2");
-  font-weight: 500;
-  font-style: italic;
-  font-display: swap;
-}
+/* Polices auto-hébergées (IM Fell English, IM Fell English SC,
+   Spectral — woff2 OFL) : déclarées depuis fonts.ts, importé tôt
+   dans main.tsx, pour partir en fichiers séparés plutôt qu'inlinées
+   en base64 dans ce CSS. Familles, poids et styles inchangés. */
 @import "tailwindcss";
 @import "tailwindcss-safe-area";
 
@@ -237,7 +183,10 @@ body {
 .volume-slider {
   -webkit-appearance: none;
   appearance: none;
-  height: 2.25rem;
+  /* 44 px déclarés, comme la règle globale des cibles tactiles :
+     le pouce se centre sur le rail (margin-top ci-dessous), pas sur
+     la hauteur du champ, donc rien ne se décale. */
+  height: 2.75rem;
   background: transparent;
   cursor: pointer;
 }
@@ -491,6 +440,11 @@ body {
   100% { transform: translate(-50%, -50%) scale(1.45); opacity: 0; }
 }
 .marker-ring {
+  /* Centrage de base, pas seulement dans les keyframes : en
+     mouvement réduit l'animation est coupée et l'anneau doit
+     rester centré sur la maison désignée, pas décalé d'une
+     demi-taille. */
+  transform: translate(-50%, -50%);
   animation: marker-ring 1.9s ease-out infinite;
 }
 
@@ -870,6 +824,24 @@ body {
 /* La carte dont le texte est ouvert porte un liseré doré plein. */
 .role-card[data-open="true"] {
   border-color: #c9a24b;
+}
+
+/* Carte-portrait focalisée au clavier : le bouton remplit la carte,
+   qui est en overflow-hidden — l'anneau de focus global (outline
+   extérieur) était rogné, et même rentrant il passait sous le
+   portrait positionné. Liseré doré intérieur en pseudo-élément,
+   au-dessus du portrait. */
+.role-card-button:focus-visible {
+  outline: none;
+}
+.role-card-button:focus-visible::after {
+  content: "";
+  position: absolute;
+  inset: 6px;
+  z-index: 5;
+  border: 3px solid var(--accent-hi);
+  border-radius: 14px;
+  pointer-events: none;
 }
 
 /* Impression des personnages : la roulette redevient une pile de

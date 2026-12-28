@@ -52,19 +52,21 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, Crown, Minus, Plus, RotateCcw, Shield, Sunrise, X } from "lucide-react";
 import type { Camp, GameState, Player, Scene } from "./game";
-import { aliveRolePowerHolders, comedienBorrowNote, fluteCandidates, fluteTurnDone, foxTrioCentre, gitaneCardsOf, isWolfRole, journal, neighbourTrioPartners, nightStepPlanOf, nightSteps, nightWithGmlVictim, nightWithWolfVictim, playerHasRolePower, vanishedNightStep, voteInstanceKey, restartGameState, roleOf, ROLE_MAP, ROLES, winnerLabel, witchPoisonWastedReason, witchSaveWastedReason } from "./game";
+import { aliveRolePowerHolders, canJudgeDemandSecondVote, cupidonCanLink, cupidonLinkState, livingLovers, isMayorSuccessorEligible, idiotGraceLabel, BORROWED_STEP_KEYS, comedienBorrowNote, fluteCandidates, fluteTurnDone, foxTrioCentre, gitaneCardsOf, isWolfRole, journal, neighbourTrioPartners, nightStepPlanOf, nightSteps, nightWithGmlVictim, nightWithWolfVictim, playerHasRolePower, vanishedNightStep, voteInstanceKey, restartGameState, roleOf, ROLE_MAP, ROLES, winnerLabel, witchPoisonWastedReason, witchSaveWastedReason } from "./game";
 import {
 continueFlow,
 continueFlowEndsGame,
 dawnFromNight,
 goToStepState,
 hunterShotState,
+hunterSkipState,
 mayorSuccessionState,
 voleurExchangeState,
 voteEliminationState,
 } from "./Play";
 import { OrnamentRule, RoleMedallion, RolePortrait, SafeImage } from "./icons";
 import { armAdvanceGuard, claimAdvance } from "./tapGuard";
+import { useDisarmOnHide } from "./lifecycle";
 import { galleryImage } from "./gallery";
 import {
 clearHunterDraft,
@@ -73,31 +75,26 @@ loadHunterDraft,
 loadServanteDraft,
 loadVoteDraft,
 saveHunterDraft,
-saveServanteDraft,
-saveVoteDraft,
+usePersistedServanteDraft,
+useVoteDraftSync,
 voteCountCheck,
 } from "./voteDraft";
 import { spaceTarget } from "./spaceTarget";
-import { pluralFr, truncateUtf16 } from "./text";
-import { preventPublicContextMenu, useFocusRescue, useIdleCursor, useLiveAnnouncement } from "./ui";
-import villageDay from "./assets/village-day.jpg";
-import villageNight from "./assets/village-night.jpg";
-import wolvesForest from "./assets/wolves-forest.jpg";
-import seerImg from "./assets/seer.jpg";
-import witchImg from "./assets/witch.jpg";
-import dawnImg from "./assets/dawn.jpg";
+import { middleEllipsis, pluralFr, truncateUtf16 } from "./text";
+import { preventPublicContextMenu, shouldAutoFocus, useFocusRescue, useIdleCursor, useLiveAnnouncement, useRovingTabIndex } from "./ui";
+import { DAWN_PAINTING, SEER_PAINTING, VILLAGE_DAY, VILLAGE_NIGHT, WITCH_PAINTING, WOLVES_FOREST, type DecorPainting } from "./decorArt";
 
-const SCENE_IMAGES: Record<Scene, string> = {
-  title: villageNight,
-  day: villageDay,
-  night: villageNight,
-  wolves: wolvesForest,
-  seer: seerImg,
-  witch: witchImg,
-  dawn: dawnImg,
-  vote: villageDay,
-  victory_village: villageDay,
-  victory_wolves: wolvesForest,
+const SCENE_IMAGES: Record<Scene, DecorPainting> = {
+  title: VILLAGE_NIGHT,
+  day: VILLAGE_DAY,
+  night: VILLAGE_NIGHT,
+  wolves: WOLVES_FOREST,
+  seer: SEER_PAINTING,
+  witch: WITCH_PAINTING,
+  dawn: DAWN_PAINTING,
+  vote: VILLAGE_DAY,
+  victory_village: VILLAGE_DAY,
+  victory_wolves: WOLVES_FOREST,
 };
 
 const SCENE_ALT: Record<Scene, string> = {
@@ -141,23 +138,29 @@ const PILOT_PHASES: GameState["phase"][] = [
 function SceneBackdrop({
   layerKey,
   src,
+  srcSet,
   alt,
   blurred,
 }: {
   layerKey: string;
   src: string;
+  /** Décors plein cadre uniquement : variantes 480 / 1024 / pleine
+   *  taille, le navigateur choisit selon l'écran (téléphone en mode
+   *  un seul appareil, projecteur/TV en pleine taille). Le fond
+   *  flouté d'un portrait épinglé n'en a pas : sa vignette suffit. */
+  srcSet?: string;
   alt: string;
   blurred?: boolean;
 }) {
-  type Layer = { key: string; src: string; alt: string; blurred?: boolean };
-  const [layers, setLayers] = useState<Layer[]>([{ key: layerKey, src, alt, blurred }]);
+  type Layer = { key: string; src: string; srcSet?: string; alt: string; blurred?: boolean };
+  const [layers, setLayers] = useState<Layer[]>([{ key: layerKey, src, srcSet, alt, blurred }]);
   useEffect(() => {
     setLayers((prev) => {
       const top = prev[prev.length - 1];
       if (top && top.key === layerKey && top.src === src) return prev;
-      return [...prev.slice(-1), { key: layerKey, src, alt, blurred }];
+      return [...prev.slice(-1), { key: layerKey, src, srcSet, alt, blurred }];
     });
-  }, [layerKey, src, alt, blurred]);
+  }, [layerKey, src, srcSet, alt, blurred]);
   useEffect(() => {
     if (layers.length < 2) return;
     const t = window.setTimeout(() => setLayers((l) => l.slice(-1)), 2400);
@@ -171,6 +174,8 @@ function SceneBackdrop({
           <div key={`${layer.key}:${i}`} className={`${top ? "scene-layer " : ""}absolute inset-0`} aria-hidden={!top || undefined}>
             <SafeImage
               src={layer.src}
+              srcSet={layer.srcSet}
+              sizes={layer.srcSet ? "100vw" : undefined}
               alt={top ? layer.alt : ""}
               fetchPriority={top ? "high" : "low"}
               className={
@@ -209,7 +214,9 @@ export function Projection({
   // d'annonce se resserre (portrait et textes un cran plus petits)
   // pour que titre et lignes tiennent au-dessus d'elle, sans
   // défilement — à largeur téléphone comme sur TV.
-  const announcementReveal = announcement?.title === "Le Chasseur a tiré !";
+  const announcementReveal =
+    announcement?.title === "Le Chasseur a tiré !" ||
+    announcement?.title === "Le Chasseur renonce à tirer";
   const announcementCompact = announcementDense || announcementReveal;
   const winner = game?.phase === "game_over" ? game.winner : null;
   // Après le vote, une page à part entière annonce l'éliminé : elle
@@ -250,6 +257,7 @@ export function Projection({
       document.removeEventListener("keydown", onKey);
     };
   }, [confirmRestart]);
+  useDisarmOnHide(confirmRestart, () => setConfirmRestart(false));
   const mist = manual
     ? manual.kind === "role" || manual.id === "decor:night" || manual.id === "decor:wolves"
     : MIST_SCENES.includes(scene);
@@ -357,12 +365,18 @@ export function Projection({
       {manual ? (
         <SceneBackdrop
           layerKey={`manual:${manual.id}`}
-          src={manual.src}
+          // Décor épinglé : plein cadre responsive, pleine taille au
+          // projecteur. Portrait épinglé : ce fond est flouté et
+          // assombri à 40 % d'opacité, la vignette 192 px y est
+          // indiscernable — la planche nette, elle, garde la pleine
+          // taille (voir plus bas).
+          src={manual.kind === "role" ? manual.thumbSrc : manual.src}
+          srcSet={manual.kind === "decor" ? manual.srcSet : undefined}
           alt={manual.kind === "decor" ? manual.alt : ""}
           blurred={manual.kind === "role"}
         />
       ) : (
-        <SceneBackdrop layerKey={scene} src={img} alt={SCENE_ALT[scene]} />
+        <SceneBackdrop layerKey={scene} src={img.src} srcSet={img.srcSet} alt={SCENE_ALT[scene]} />
       )}
 
       {/* Legibility gradient + vignette, like a theatre backdrop. */}
@@ -738,8 +752,12 @@ function NameGrid({
 }) {
   const variant = useContext(ControlsVariantContext);
   const dense: 0 | 1 | 2 = players.length >= 34 ? 2 : players.length >= 21 ? 1 : 0;
+  // Plaque de prénoms au clavier / D-pad : un seul arrêt Tab pour
+  // tous les prénoms, flèches ensuite — à 47 joueurs, traverser la
+  // plaque ne demande plus 47 Tab. Les prénoms seuls, jamais un rôle.
+  const rovingRef = useRovingTabIndex<HTMLDivElement>("button");
   return (
-    <div className={`flex flex-wrap items-center justify-center ${dense === 2 ? "tv:mt-1.5 tv:gap-1" : dense === 1 ? "tv:mt-2 tv:gap-1.5" : "tv:mt-2 tv:gap-2"} ${variant === "table" ? "mt-3 gap-2" : "mt-5 gap-2.5"}`}>
+    <div ref={rovingRef} className={`flex flex-wrap items-center justify-center ${dense === 2 ? "tv:mt-1.5 tv:gap-1" : dense === 1 ? "tv:mt-2 tv:gap-1.5" : "tv:mt-2 tv:gap-2"} ${variant === "table" ? "mt-3 gap-2" : "mt-5 gap-2.5"}`}>
       {players.map((p) => (
         <NameButton key={p.id} player={p} selected={selectedIds.includes(p.id)} onClick={() => onTap(p)} dense={dense} />
       ))}
@@ -766,6 +784,7 @@ function ActionButton({
   compactTv,
   autoFocus,
   id,
+  ariaLabel,
 }: {
   children: ReactNode;
   onClick: () => void;
@@ -775,6 +794,7 @@ function ActionButton({
   compactTv?: boolean;
   autoFocus?: boolean;
   id?: string;
+  ariaLabel?: string;
 }) {
   const handleClick = () => {
     if (guarded && !claimAdvance()) return;
@@ -785,6 +805,8 @@ function ActionButton({
       <button
         type="button"
         id={id}
+        aria-label={ariaLabel}
+        data-advance-guard={guarded ? "" : undefined}
         autoFocus={autoFocus}
         disabled={disabled}
         onClick={handleClick}
@@ -798,6 +820,8 @@ function ActionButton({
     <button
       type="button"
       id={id}
+      aria-label={ariaLabel}
+      data-advance-guard={guarded ? "" : undefined}
       autoFocus={autoFocus}
       disabled={disabled}
       onClick={handleClick}
@@ -808,11 +832,14 @@ function ActionButton({
   );
 }
 
-function GhostAction({ children, onClick, pressed, disabled, guarded, compactTv }: { children: ReactNode; onClick: () => void; pressed?: boolean; disabled?: boolean; guarded?: boolean; compactTv?: boolean }) {
+function GhostAction({ children, onClick, pressed, disabled, guarded, compactTv, ariaLabel, id }: { children: ReactNode; onClick: () => void; pressed?: boolean; disabled?: boolean; guarded?: boolean; compactTv?: boolean; ariaLabel?: string; id?: string }) {
   const variant = useContext(ControlsVariantContext);
   return (
     <button
       type="button"
+      id={id}
+      aria-label={ariaLabel}
+      data-advance-guard={guarded ? "" : undefined}
       aria-pressed={pressed}
       disabled={disabled}
       onClick={() => {
@@ -861,6 +888,10 @@ function TurnControlsInner({
   gameId?: number | null;
 }) {
   const variant = useContext(ControlsVariantContext);
+  // Lignes du vote (plaque) : un seul arrêt Tab pour tous les
+  // contrôles des lignes, flèches / PageUp / PageDown ensuite. Le
+  // bouton « − » qui se désactive à zéro voix ne perd plus le focus.
+  const voteRovingRef = useRovingTabIndex<HTMLDivElement>("button");
   // The choice currently shown large, waiting for the masking touch. `base`
   // is the state that already records the choice, so masking advances from
   // exactly what was saved — never from a stale poll.
@@ -893,10 +924,29 @@ function TurnControlsInner({
     setPickSel(id);
     setConfirmFocusId(focusRow ? id : null);
   };
+  // Désarmement (délai, Échap, Annuler) : si le focus vivait sur
+  // « Confirmer » / « Annuler », il revient au bouton « Éliminer » de
+  // la même ligne au lieu de tomber sur le corps de la page.
+  const [restoreFocusId, setRestoreFocusId] = useState<string | null>(null);
   const disarmConfirm = () => {
+    if (pickSel && game.phase === "day_vote") {
+      const active = document.activeElement as HTMLElement | null;
+      if (
+        active &&
+        (active.id === `confirm-eliminate-projection-${pickSel}` ||
+          active.id === `cancel-eliminate-projection-${pickSel}`)
+      ) {
+        setRestoreFocusId(`eliminate-projection-${pickSel}`);
+      }
+    }
     setPickSel(null);
     setConfirmFocusId(null);
   };
+  useEffect(() => {
+    if (!restoreFocusId || pickSel) return;
+    document.getElementById(restoreFocusId)?.focus({ preventScroll: true });
+    setRestoreFocusId(null);
+  }, [restoreFocusId, pickSel]);
   // Full day-vote counting, at parity with the narrator's screen.
   // Comptage restauré après rechargement de cet écran, lié à l'instance
   // exacte du vote (voir voteDraft.ts).
@@ -912,20 +962,48 @@ function TurnControlsInner({
   // Le joueur pour lequel vote le désigné du Bouc Émissaire quand il
   // vote double (sa seconde voix, comme la couronne du Maire).
   const [doubleTargetId, setDoubleTargetId] = useState<string | null>(initialDraft.doubleTargetId);
-  useEffect(() => {
-    // Hors vote, ne pas écraser un brouillon de vote en cours avec l'état
-    // local d'une autre phase (nuit, débats…) : seul l'écran de vote
-    // écrit le brouillon.
-    if (game.phase !== "day_vote") return;
-    saveVoteDraft(gameId, game, { votes, mayorTargetId, doubleTargetId, boucSel });
-    // game ne sert qu'à lier le brouillon à l'instance du vote courant.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameId, game.phase, votes, mayorTargetId, doubleTargetId, boucSel]);
-  useEffect(() => {
-    if (game.phase !== "day_vote") return;
-    saveServanteDraft(gameId, game, "projection", servanteSwap);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameId, game.phase, servanteSwap]);
+  // Remises à zéro « Second tour » (voir voteDraft.ts) : le compteur
+  // voyage dans le brouillon pour désarmer la confirmation de
+  // l'autre écran sans désarmer sa Servante.
+  const [voteResetNonce, setVoteResetNonce] = useState(initialDraft.resetNonce);
+  // Brouillon public synchronisé entre onglets du même appareil :
+  // comptage commencé sur le téléphone retrouvé ici, et inversement,
+  // effacé partout après confirmation/annulation (voir voteDraft.ts).
+  // Hors vote, le hook ne lit ni n'écrit rien.
+  useVoteDraftSync({
+    gameId,
+    game,
+    draft: { votes, mayorTargetId, doubleTargetId, boucSel, mayorId: game.mayorId, doubleVoterId: game.doubleVoteId, resetNonce: voteResetNonce },
+    apply: (draft) => {
+      setVotes(draft.votes);
+      setMayorTargetId(draft.mayorId === game.mayorId ? draft.mayorTargetId : null);
+      setDoubleTargetId(draft.doubleVoterId === game.doubleVoteId ? draft.doubleTargetId : null);
+      setBoucSel(draft.boucSel);
+      setVoteResetNonce(draft.resetNonce);
+    },
+    onCleared: () => {
+      disarmConfirm();
+      setServanteSwap(false);
+    },
+    // « Second tour » touché sur l'autre écran : confirmation
+    // désarmée ici aussi, Servante armée gardée, comme là-bas.
+    onSecondTourReset: () => {
+      disarmConfirm();
+    },
+  });
+  usePersistedServanteDraft(gameId, game, "projection", servanteSwap);
+  // Maire / désigné du Bouc changé pendant le comptage : couronne et
+  // ×2 de l'ancien votant s'effacent (voir le téléphone).
+  const [boundMayorId, setBoundMayorId] = useState(game.mayorId);
+  if (boundMayorId !== game.mayorId) {
+    setBoundMayorId(game.mayorId);
+    if (mayorTargetId !== null) setMayorTargetId(null);
+  }
+  const [boundDoubleVoterId, setBoundDoubleVoterId] = useState(game.doubleVoteId);
+  if (boundDoubleVoterId !== game.doubleVoteId) {
+    setBoundDoubleVoterId(game.doubleVoteId);
+    if (doubleTargetId !== null) setDoubleTargetId(null);
+  }
   // Confirmation d'élimination armée au vote : Échap ou le bouton
   // « Annuler » la désarment sans toucher au comptage des voix, et
   // elle se désarme seule après quelques secondes — une confirmation
@@ -944,6 +1022,8 @@ function TurnControlsInner({
     // disarmConfirm ne lit que des setters stables.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [game.phase, pickSel]);
+  // Arrière-plan : désarmement immédiat, minuteur gelé ou non.
+  useDisarmOnHide(game.phase === "day_vote" && Boolean(pickSel), disarmConfirm);
   useEffect(() => {
     if (!confirmFocusId) return;
     document
@@ -1057,8 +1137,9 @@ function TurnControlsInner({
         <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-safe-offset-3 pb-safe tv:bottom-8">
           <button
             type="button"
-            autoFocus
-            aria-label={`${flash.kicker} ${flash.big}. Toucher pour masquer et passer à la suite.`}
+            autoFocus={spaceTarget === "tv" || shouldAutoFocus()}
+            aria-label="Choix enregistré. Toucher pour masquer et passer à la suite."
+            data-advance-guard=""
             onClick={() => {
               // Masquer fait avancer : gardé contre le double-toucher
               // (le choix vient d'être touché, le flash couvre l'écran).
@@ -1086,8 +1167,9 @@ function TurnControlsInner({
         <ControlPlaque>
           <button
             type="button"
-            autoFocus
-            aria-label={`${flash.kicker} ${flash.big}. Toucher pour masquer et passer à la suite.`}
+            autoFocus={spaceTarget === "tv" || shouldAutoFocus()}
+            aria-label="Choix enregistré. Toucher pour masquer et passer à la suite."
+            data-advance-guard=""
             onClick={() => {
               // Masquer fait avancer : gardé contre le double-toucher
               // (le choix vient d'être touché, le flash couvre l'écran).
@@ -1139,8 +1221,9 @@ function TurnControlsInner({
             <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-safe-offset-3 pb-safe tv:bottom-8">
               <button
                 type="button"
-                autoFocus
-                aria-label={`La Voyante découvre ${big}. Toucher pour masquer et passer à la suite.`}
+                autoFocus={spaceTarget === "tv" || shouldAutoFocus()}
+                aria-label="Choix enregistré. Toucher pour masquer et passer à la suite."
+            data-advance-guard=""
                 onClick={() => advanceNight(game)}
                 className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-full border border-[#e3c169]/60 bg-black/78 px-5 py-3 text-center shadow-[0_16px_44px_-10px_rgba(0,0,0,0.9)] backdrop-blur-[4px] transition active:scale-[0.98] focus:outline-none focus:ring-4 focus:ring-[var(--accent)]"
               >
@@ -1159,8 +1242,9 @@ function TurnControlsInner({
             <ControlPlaque>
               <button
                 type="button"
-                autoFocus
-                aria-label={`La Voyante découvre ${big}. Toucher pour masquer et passer à la suite.`}
+                autoFocus={spaceTarget === "tv" || shouldAutoFocus()}
+                aria-label="Choix enregistré. Toucher pour masquer et passer à la suite."
+            data-advance-guard=""
                 onClick={() => advanceNight(game)}
                 className="block w-full rounded-sm focus:outline-none focus:ring-4 focus:ring-[var(--accent)]"
               >
@@ -1228,7 +1312,12 @@ function TurnControlsInner({
       );
     }
 
-    const head = <PlaqueHead kicker={`Nuit ${game.round} · ${step.title}`} portraitRoleId={step.roleId} />;
+    const head = (
+      <PlaqueHead
+        kicker={`Nuit ${game.round} · ${step.title}`}
+        portraitRoleId={BORROWED_STEP_KEYS.has(step.key) ? "comedien" : step.roleId}
+      />
+    );
     const toggleMulti = (p: Player) =>
       setMultiSel((prev) => (prev.includes(p.id) ? prev.filter((x) => x !== p.id) : prev.length >= 2 ? prev : [...prev, p.id]));
 
@@ -1282,7 +1371,7 @@ function TurnControlsInner({
               <GhostAction
                 compactTv
                 disabled={bothWolves}
-                onClick={() => pickAndFlash(voleurExchangeState(game, null, actorRoleId), "Le Voleur a fait son choix", "Son destin est scellé")}
+                onClick={() => pickAndFlash(voleurExchangeState(game, null, actorRoleId), actorRoleId === "comedien" ? "Le Comédien a fait son choix" : "Le Voleur a fait son choix", "Son destin est scellé")}
               >
                 {actorRoleId === "comedien" ? "Il garde sa carte de Comédien" : "Il garde sa carte de Voleur"}
               </GhostAction>
@@ -1291,7 +1380,7 @@ function TurnControlsInner({
                   compactTv
                   key={`${cardId}-take-${i}`}
                   onClick={() =>
-                    pickAndFlash(voleurExchangeState(game, cardId, actorRoleId), "Le Voleur a fait son choix", "Son destin est scellé")
+                    pickAndFlash(voleurExchangeState(game, cardId, actorRoleId), actorRoleId === "comedien" ? "Le Comédien a fait son choix" : "Le Voleur a fait son choix", "Son destin est scellé")
                   }
                 >
                   Il prend : {cardLabel(cardId)}
@@ -1412,7 +1501,21 @@ function TurnControlsInner({
           </ControlPlaque>
         );
       }
-      case "voyante":
+      case "voyante": {
+        // Une seule carte par nuit, comme sur le téléphone et la table :
+        // dès qu'un joueur est sondé, sa carte est retournée et on ne
+        // peut plus en sonder un autre cette nuit, même en revenant
+        // en arrière sur cette étape.
+        if (game.night.seerTargetId) {
+          return (
+            <ControlPlaque>
+              {head}
+              <div className="mt-6">
+                <ActionButton onClick={() => advanceNight(game)}>Passer au tour suivant</ActionButton>
+              </div>
+            </ControlPlaque>
+          );
+        }
         return (
           <ControlPlaque>
             {head}
@@ -1431,6 +1534,7 @@ function TurnControlsInner({
             />
           </ControlPlaque>
         );
+      }
       case "loups": {
         // Les loups ne dévorent jamais un des leurs : seuls les
         // villageois apparaissent. En revenant en arrière, si la meute
@@ -1514,8 +1618,11 @@ function TurnControlsInner({
         );
       }
       case "cupidon": {
-        const lovers = game.players.filter((p) => p.loverId);
-        if (lovers.length === 2) {
+        // Relier dès qu'aucun couple de deux vivants n'existe
+        // (Cupidon emprunté ou renouvelé, ancien couple mort) et
+        // pour la Servante devenue Cupidon ; un couple vivant déjà
+        // lié verrouille le tour (voir game.ts).
+        if (!cupidonCanLink(game)) {
           return (
             <ControlPlaque>
               {head}
@@ -1535,13 +1642,7 @@ function TurnControlsInner({
                 disabled={!a || !b}
                 onClick={() => {
                   if (!a || !b) return;
-                  const next: GameState = {
-                    ...game,
-                    players: game.players.map((p) =>
-                      p.id === a ? { ...p, loverId: b } : p.id === b ? { ...p, loverId: a } : p,
-                    ),
-                    journal: journal(game, `Cupidon a lié ${nameOf(a)} et ${nameOf(b)}.`),
-                  };
+                  const next: GameState = cupidonLinkState(game, a, b);
                   pickAndFlash(next, "Cupidon a lié deux cœurs", `${nameOf(a)} et ${nameOf(b)}`);
                 }}
               >
@@ -1580,7 +1681,7 @@ function TurnControlsInner({
                 ),
               };
           // The screen never says which way he chose — only that it is sealed.
-          pickAndFlash(next, "Le Chien-Loup a fait son choix", "Son destin est scellé");
+          pickAndFlash(next, actorRoleId === "comedien" ? "Le Comédien a fait son choix" : "Le Chien-Loup a fait son choix", "Son destin est scellé");
         };
         return (
           <ControlPlaque>
@@ -1629,34 +1730,40 @@ function TurnControlsInner({
               Flairés : {trioNames.length} / 3
             </p>
             <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
-              <GhostAction
+              {/* Le verdict est calculé par l'application, comme sur le
+                  téléphone et la table : le narrateur n'a pas à le
+                  trancher lui-même au risque de faire perdre son
+                  pouvoir au Renard par erreur. Il s'affiche en grand
+                  pour le Renard, yeux ouverts à son tour. */}
+              <ActionButton
                 guarded
                 disabled={multiSel.length !== 3}
                 onClick={() => {
+                  const hasWolf = multiSel.some((id) => {
+                    const p = game.players.find((x) => x.id === id);
+                    return p ? isWolfRole(p.roleId) : false;
+                  });
                   const next: GameState = {
                     ...game,
-                    night: { ...game.night, foxTargetId: foxTrioCentre(game, multiSel) },
-                    journal: journal(game, `Le Renard flaire ${trioNames.join(", ")} : un loup rôde parmi eux, il garde son pouvoir.`),
+                    night: {
+                      ...game.night,
+                      foxTargetId: foxTrioCentre(game, multiSel),
+                      foxLostPower: !hasWolf,
+                    },
+                    journal: journal(
+                      game,
+                      `Le Renard flaire ${trioNames.join(", ")} : ${hasWolf ? "un loup rôde parmi eux, il garde son pouvoir." : "aucun loup — il perd son pouvoir."}`,
+                    ),
                   };
-                  save(advancedState(next));
+                  pickAndFlash(
+                    next,
+                    "Le Renard a flairé",
+                    hasWolf ? "Un loup rôde parmi les trois" : "Aucun loup — il perd son pouvoir",
+                  );
                 }}
               >
-                Un loup rôde parmi les trois
-              </GhostAction>
-              <GhostAction
-                guarded
-                disabled={multiSel.length !== 3}
-                onClick={() => {
-                  const next: GameState = {
-                    ...game,
-                    night: { ...game.night, foxTargetId: foxTrioCentre(game, multiSel), foxLostPower: true },
-                    journal: journal(game, `Le Renard flaire ${trioNames.join(", ")} : aucun loup — il perd son pouvoir.`),
-                  };
-                  save(advancedState(next));
-                }}
-              >
-                Aucun loup — il perd son pouvoir
-              </GhostAction>
+                Valider le flair
+              </ActionButton>
             </div>
           </ControlPlaque>
         );
@@ -1923,7 +2030,9 @@ function TurnControlsInner({
           <ControlPlaque>
             {head}
             <div className="mt-6">
-              <ActionButton onClick={() => advanceNight(game)}>Ils se sont reconnus — tour suivant</ActionButton>
+              <ActionButton onClick={() => advanceNight(game)}>
+                {livingLovers(game) ? "Ils se sont reconnus — tour suivant" : "Passer au tour suivant"}
+              </ActionButton>
             </div>
           </ControlPlaque>
         );
@@ -1942,16 +2051,11 @@ function TurnControlsInner({
           <ControlPlaque>
             {head}
             <div className="mt-6">
-              <ActionButton onClick={() => advanceNight(game)}>Ils se sont reconnus — tour suivant</ActionButton>
-            </div>
-          </ControlPlaque>
-        );
-      case "montreur":
-        return (
-          <ControlPlaque>
-            {head}
-            <div className="mt-6">
-              <ActionButton onClick={() => advanceNight(game)}>Place notée — tour suivant</ActionButton>
+              <ActionButton onClick={() => advanceNight(game)}>
+                {step.key === "deux_soeurs"
+                  ? "Elles se sont reconnues — tour suivant"
+                  : "Ils se sont reconnus — tour suivant"}
+              </ActionButton>
             </div>
           </ControlPlaque>
         );
@@ -2043,11 +2147,34 @@ function TurnControlsInner({
   if (game.phase === "hunter_shot") {
     const hunter = game.players.find((p) => p.id === game.pendingHunterId);
     const target = game.players.find((p) => p.id === pickSel);
+    if (!hunter || alive.filter((p) => p.id !== hunter.id).length === 0) {
+      // Tir sans Chasseur ou sans cible : terminer proprement.
+      return (
+        <ControlPlaque>
+          <PlaqueHead kicker="Dernière volonté du Chasseur" portraitRoleId="chasseur" />
+          <div className="mt-6">
+            <ActionButton
+              guarded
+              onClick={() =>
+                save(
+                  continueFlow(
+                    { ...game, pendingHunterId: null, pendingHunterIds: [] },
+                    game.chainFrom === "vote" || game.chainFrom === "vote_resume" ? "night" : "debate",
+                  ),
+                )
+              }
+            >
+              Continuer la partie
+            </ActionButton>
+          </div>
+        </ControlPlaque>
+      );
+    }
     return (
       <ControlPlaque>
         <PlaqueHead kicker="Dernière volonté du Chasseur" portraitRoleId="chasseur" />
         <NameGrid players={alive.filter((p) => p.id !== hunter?.id)} selectedIds={pickSel ? [pickSel] : []} onTap={(p) => setPickSel(p.id)} />
-        <div className="mt-6">
+        <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
           <ActionButton
             guarded
             danger
@@ -2066,17 +2193,54 @@ function TurnControlsInner({
           >
             {target ? `Le Chasseur tire sur ${target.name}` : "Le Chasseur tire"}
           </ActionButton>
+          {/* Le tir est facultatif : renoncement explicite, gardé
+              comme le tir, brouillon de cible effacé comme après un
+              tir. */}
+          <GhostAction
+            guarded
+            onClick={() => {
+              const next = hunterSkipState(game);
+              setPickSel(null);
+              clearHunterDraft(gameId);
+              save(next);
+            }}
+          >
+            Ne pas tirer
+          </GhostAction>
         </div>
       </ControlPlaque>
     );
   }
 
   if (game.phase === "mayor_succession") {
+    const successors = alive.filter(isMayorSuccessorEligible);
+    if (successors.length === 0) {
+      return (
+        <ControlPlaque>
+          <PlaqueHead kicker="Succession du Maire" />
+          <div className="mt-6">
+            <ActionButton
+              guarded
+              onClick={() =>
+                save(
+                  continueFlow(
+                    { ...game, pendingMayorDeath: false, mayorId: null },
+                    game.chainFrom === "vote" || game.chainFrom === "vote_resume" ? "night" : "debate",
+                  ),
+                )
+              }
+            >
+              Continuer la partie
+            </ActionButton>
+          </div>
+        </ControlPlaque>
+      );
+    }
     return (
       <ControlPlaque>
         <PlaqueHead kicker="Succession du Maire" />
         <NameGrid
-          players={alive}
+          players={successors}
           selectedIds={[]}
           onTap={(p) => {
             // Désignation immédiate, sans confirmation : le second
@@ -2189,6 +2353,7 @@ function TurnControlsInner({
       setServanteSwap(false);
       disarmConfirm();
       setBoucSel(null);
+      setVoteResetNonce(0);
       clearVoteDraft(gameId);
       save(next);
     };
@@ -2206,7 +2371,7 @@ function TurnControlsInner({
               </p>
             </div>
             <NameGrid
-              players={alive}
+              players={alive.filter((p) => !p.idiotRevealed)}
               selectedIds={boucSel ? [boucSel] : []}
               onTap={(p) => setBoucSel(boucSel === p.id ? null : p.id)}
             />
@@ -2263,7 +2428,7 @@ function TurnControlsInner({
           </p>
         )}
         <div className={`flex flex-col items-center ${game.boucDesignationPending ? "tv:hidden" : "tv:flex-row tv:flex-wrap tv:justify-center tv:gap-x-3"}`}>
-        {judge && !game.judgeUsed && (
+        {judge && canJudgeDemandSecondVote(game) && (
           <div className={`mt-4 flex flex-wrap items-center justify-center gap-3 ${voteDenseTv ? "tv:mt-1" : "tv:mt-2"}`}>
             <GhostAction compactTv={voteTwoColTv} onClick={() => save({ ...game, judgeUsed: true, secondVotePending: true })}>
               Le Juge Bègue exige un second vote
@@ -2296,7 +2461,7 @@ function TurnControlsInner({
           </div>
         )}
         </div>
-        <div className={`mt-5 space-y-2.5 ${voteThreeColTv ? "tv:mt-1 tv:grid tv:grid-cols-3 tv:gap-x-2 tv:gap-y-[1px] tv:space-y-0" : voteDenseTv ? "tv:mt-1 tv:grid tv:grid-cols-2 tv:gap-x-3 tv:gap-y-[1px] tv:space-y-0" : voteTwoColTv ? "tv:mt-2.5 tv:grid tv:grid-cols-2 tv:gap-x-3 tv:gap-y-1.5 tv:space-y-0" : "tv:mt-3 tv:space-y-1.5"} ${game.boucDesignationPending ? "tv:hidden" : ""}`}>
+        <div ref={voteRovingRef} className={`mt-5 space-y-2.5 ${voteThreeColTv ? "tv:mt-1 tv:grid tv:grid-cols-3 tv:gap-x-2 tv:gap-y-[1px] tv:space-y-0" : voteDenseTv ? "tv:mt-1 tv:grid tv:grid-cols-2 tv:gap-x-3 tv:gap-y-[1px] tv:space-y-0" : voteTwoColTv ? "tv:mt-2.5 tv:grid tv:grid-cols-2 tv:gap-x-3 tv:gap-y-1.5 tv:space-y-0" : "tv:mt-3 tv:space-y-1.5"} ${game.boucDesignationPending ? "tv:hidden" : ""}`}>
           {alive.map((p) => {
             const counted = votes[p.id] ?? 0;
             const total = totalFor(p);
@@ -2307,10 +2472,21 @@ function TurnControlsInner({
                 className={`flex flex-wrap items-center justify-center gap-x-3 gap-y-2 rounded-xl border border-[#e9d9a8]/20 bg-black/35 px-4 py-2.5 max-[480px]:gap-x-2 max-[480px]:px-2.5 ${voteDenseTv ? "tv:flex-nowrap tv:gap-x-1.5 tv:px-2.5 tv:py-[1px]" : voteTwoColTv ? "tv:flex-nowrap tv:gap-x-1.5 tv:px-2.5 tv:py-1" : "tv:gap-x-2 tv:px-3 tv:py-1.5"}`}
               >
                 <span className={`font-display min-w-[7rem] flex-1 text-left max-[480px]:min-w-0 text-[clamp(1.05rem,2.5vw,1.5rem)] text-[#f5edd6] [overflow-wrap:anywhere] ${voteVeryDenseTv ? "tv:min-w-0 tv:truncate tv:text-[0.85rem] tv:leading-tight" : voteThreeColTv ? "tv:min-w-0 tv:truncate tv:text-[0.9rem] tv:leading-tight" : voteDenseTv ? "tv:min-w-0 tv:truncate tv:text-[0.98rem] tv:leading-tight" : voteTwoColTv ? "tv:min-w-0 tv:truncate tv:text-[1.02rem] tv:leading-tight" : "tv:min-w-[5.5rem] tv:text-[1.05rem]"}`}>
-                  {p.name}
+                  {/* TV dense : ellipse au milieu plutôt que troncature
+                      CSS, pour que deux prénoms longs à préfixe commun
+                      restent distinguables par leur fin. Hors TV, le
+                      prénom entier passe à la ligne. */}
+                  {voteTwoColTv ? (
+                    <>
+                      <span className="tv:hidden">{p.name}</span>
+                      <span className="hidden tv:inline">{middleEllipsis(p.name, 9, 7)}</span>
+                    </>
+                  ) : (
+                    p.name
+                  )}
                   {p.isMayor && <Crown size={16} aria-label="Maire" className="ml-2 inline text-[var(--accent-hi)]" />}
-                  {playerHasRolePower(game, p, "idiot") && p.idiotRevealed && (
-                    <span className="ml-2 text-[clamp(0.8rem,1.8vw,1rem)] text-[#cdbcf2] tv:text-[0.78rem]">{voteTwoColTv ? <><span className="tv:hidden">Idiot révélé</span><span className="hidden tv:inline">Idiot</span></> : "Idiot révélé"}</span>
+                  {idiotGraceLabel(p) && (
+                    <span className="ml-2 text-[clamp(0.8rem,1.8vw,1rem)] text-[#cdbcf2] tv:text-[0.78rem]">{voteTwoColTv ? <><span className="tv:hidden">{idiotGraceLabel(p)}</span><span className="hidden tv:inline">{p.roleId === "idiot" ? "Idiot" : "Gracié"}</span></> : idiotGraceLabel(p)}</span>
                   )}
                   {p.id === game.crowTargetId && (
                     <span className="ml-2 text-[clamp(0.8rem,1.8vw,1rem)] text-[#cdbcf2] tv:text-[0.78rem]">{voteTwoColTv ? <><span className="tv:hidden">+2 Corbeau</span><span className="hidden tv:inline">+2</span></> : "+2 Corbeau"}</span>
@@ -2378,12 +2554,14 @@ function TurnControlsInner({
                       guarded
                       danger
                       id={`confirm-eliminate-projection-${p.id}`}
+                      ariaLabel={`Confirmer l’élimination de ${p.name}`}
                       onClick={() => eliminate(p.id)}
                     >
                       Confirmer
                     </ActionButton>
                     <button
                       type="button"
+                      id={`cancel-eliminate-projection-${p.id}`}
                       aria-label={`Annuler l’élimination de ${p.name}`}
                       title="Annuler"
                       onClick={disarmConfirm}
@@ -2396,6 +2574,8 @@ function TurnControlsInner({
                 ) : (
                   <GhostAction
                     compactTv={voteTwoColTv}
+                    id={`eliminate-projection-${p.id}`}
+                    ariaLabel={`Éliminer ${p.name}`}
                     onClick={() => {
                       // « Confirmer » apparaît à la place d'« Éliminer » :
                       // un double-toucher ne doit pas confirmer tout seul.
@@ -2480,6 +2660,22 @@ function TurnControlsInner({
                   : "Éliminer le Bouc Émissaire — c’est lui qui tombe en cas d’égalité"}
               </span>
             </ActionButton>
+          </div>
+        )}
+        {tied && maxTotal > 0 && !bouc && !mayor && (
+          <div className={`mt-4 flex justify-center ${voteDenseTv ? "tv:mt-1" : "tv:mt-2"}`}>
+            <GhostAction
+              compactTv={voteTwoColTv}
+              onClick={() => {
+                setVotes({});
+                setMayorTargetId(null);
+                setDoubleTargetId(null);
+                setVoteResetNonce((n) => n + 1);
+                disarmConfirm();
+              }}
+            >
+              Second tour : remettre les mains à zéro
+            </GhostAction>
           </div>
         )}
         {/* Le gros bouton du bas suit la même confirmation en deux

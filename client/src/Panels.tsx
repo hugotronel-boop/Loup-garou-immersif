@@ -1,6 +1,6 @@
 // Narrator side panels: player board (secret), projection control, sounds, journal.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
 BookOpen,
 Check,
@@ -23,11 +23,13 @@ ROLES,
 ROLE_MAP,
 aliveRolePowerHolders,
 applyDeaths,
+bearGrowlPlayers,
 checkWinner,
 deathSideEffectLines,
 effectiveSectaireHatedIds,
 elderKilledByVillage,
 enfantBascule,
+isMayorSuccessorEligible,
 isNarratorNote,
 isWolfRole,
 journal,
@@ -36,17 +38,20 @@ pendingHunterQueue,
 pendingKnightQueue,
 playerHasRolePower,
 roleOf,
+sceneForPhase,
 winnerLabel,
 } from "./game";
-import { getScreenPin, setScreenPin } from "./screenLock";
+import { getScreenPin, isScreenPinPersisted, setScreenPin, subscribeScreenLock } from "./screenLock";
 import { continueFlow, deathLines, gameOver } from "./Play";
 import { tableSfx, type TableSoundEvent } from "./tableSfx";
-import { matchesSearch } from "./search";
+import { normalizeSearchText } from "./search";
 import { GhostButton, PlayerNamesEditor, PrimaryButton, SeatOrderButtons } from "./ui";
 import { OrnamentRule, RolePortrait, SafeImage } from "./icons";
 import { GALLERY_DECORS, GALLERY_ROLES, galleryImage } from "./gallery";
 import { TablePlacementOverlay } from "./TableVillage";
 import { truncateUtf16 } from "./text";
+import { useDisarmOnHide } from "./lifecycle";
+import { armAdvanceGuard, claimAdvance } from "./tapGuard";
 
 type Save = (next: GameState) => void;
 
@@ -81,10 +86,14 @@ const PLAYING_PHASES: GameState["phase"][] = [
  * réanimer le condamné du vote ne doit pas laisser l'écran collectif
  * annoncer un mort qui revit, ou un rôle qui n'est plus le sien, alors
  * que le téléphone dit autre chose. L'annonce d'aube est recomposée
- * depuis les morts de la nuit encore morts (rouille comprise), en
- * gardant ses lignes déjà proclamées (Ancien, ours, Spirite) ; les
- * autres annonces perdent les lignes de mort des joueurs revenus à la
- * vie et voient le rôle des morts corrigé. Le journal, lui, garde
+ * depuis les morts de la nuit encore morts (rouille comprise) et ses
+ * lignes d'appoint sont recalculées depuis l'état corrigé — survie
+ * ou chute de l'Ancien, grognement de l'ours, Spirite désigné : une
+ * correction qui retire le rôle, réanime le Spirite ou éloigne le
+ * loup voisin ne laisse pas l'écran proclamer ce qui n'est plus vrai.
+ * Les autres annonces perdent les lignes de mort (et de chagrin) des
+ * joueurs revenus à la vie, voient le rôle des morts corrigé et le
+ * portrait qui les accompagne suivre. Le journal, lui, garde
  * l'historique : la correction y est déjà journalisée.
  */
 function resyncAnnouncement(state: GameState): GameState["announcement"] {
@@ -97,19 +106,48 @@ function resyncAnnouncement(state: GameState): GameState["announcement"] {
         ? `On a retrouvé ${p.name} sans vie — victime de la rouille du Chevalier. C’était : ${role.name}.`
         : `On a retrouvé ${p.name} sans vie — victime de la rouille du Chevalier.`;
     }
+    if (p.deathCause?.includes("chagrin")) {
+      // Mort en chaîne (amoureux du loup rouillé compris) : nommée
+      // comme à l'aube et au vote, jamais comme victime de la rouille.
+      return state.options.revealRoleOnDeath && role
+        ? `${p.name} meurt de chagrin. C’était : ${role.name}.`
+        : `${p.name} meurt de chagrin.`;
+    }
     return deathLines(state, [{ playerId: p.id }])[0] ?? `On a retrouvé ${p.name} sans vie.`;
   };
   if (announcement.title === "Le jour se lève sur Thiercelieux") {
     const deaths = state.lastNightDeaths
       .map((id) => state.players.find((p) => p.id === id && !p.alive))
       .filter((p): p is Player => Boolean(p));
-    const extras = announcement.lines.filter(
-      (line) =>
-        line.startsWith("L’Ancien a survécu") ||
-        line.startsWith("L’Ancien est tombé") ||
-        line.startsWith("L’ours du Montreur") ||
-        line.startsWith("Le Spirite ("),
-    );
+    // Lignes d'appoint recalculées, jamais simplement conservées :
+    // chacune exige encore son fait dans l'état corrigé.
+    const hasHolder = (roleId: string) =>
+      state.players.some((p) => playerHasRolePower(state, p, roleId));
+    const extras: string[] = [];
+    // Même garde qu'à l'aube : pas de survie proclamée si le
+    // détenteur du pouvoir Ancien est mort dans l'état corrigé.
+    if (
+      state.ancienSurvived &&
+      state.players.some((p) => p.alive && playerHasRolePower(state, p, "ancien"))
+    ) {
+      extras.push("L’Ancien a survécu à la première attaque des loups.");
+    }
+    if (
+      state.options.revealRoleOnDeath &&
+      state.villagePowersLost &&
+      deaths.some((p) => playerHasRolePower(state, p, "ancien"))
+    ) {
+      extras.push("L’Ancien est tombé : tous les villageois perdent leurs pouvoirs.");
+    }
+    if (bearGrowlPlayers(state).length > 0) {
+      extras.push("L’ours du Montreur d’Ours grogne — grrrr : un Loup-Garou est parmi ses voisins.");
+    }
+    const spirite = state.night.spiriteId
+      ? state.players.find((p) => p.id === state.night.spiriteId)
+      : undefined;
+    if (spirite?.alive && hasHolder("gitane")) {
+      extras.push(`Le Spirite (${spirite.name}) pose sa question au premier éliminé.`);
+    }
     const lines =
       deaths.length > 0
         ? [...deaths.map(deathLineFor), ...extras]
@@ -122,19 +160,36 @@ function resyncAnnouncement(state: GameState): GameState["announcement"] {
     else if (deaths.length === 0 && extras.some((l) => l.startsWith("L’ours"))) roleId = "montreur_d_ours";
     return { ...announcement, lines, roleId };
   }
-  // Vote, tir du Chasseur, Idiot, Servante : les lignes de mort suivent
-  // l'état corrigé, le reste de l'annonce est historique.
-  let removedDeath = false;
+  // Vote, tir du Chasseur, Idiot, Servante : les lignes de mort et de
+  // chagrin suivent l'état corrigé (rôle, réanimation), la chute de
+  // l'Ancien n'est proclamée que si elle tient toujours, le reste de
+  // l'annonce est historique.
   const lines = announcement.lines.flatMap((line) => {
     const dead = state.players.find(
       (p) => line.startsWith(`On a retrouvé ${p.name} sans vie`),
     );
-    if (!dead) return [line];
-    if (dead.alive) {
-      removedDeath = true;
-      return [];
+    if (dead) {
+      if (dead.alive) return [];
+      return [deathLineFor(dead)];
     }
-    return [deathLineFor(dead)];
+    const grieving = state.players.find((p) => line.startsWith(`${p.name} meurt de chagrin`));
+    if (grieving) {
+      if (grieving.alive) return [];
+      const role = roleOf(grieving);
+      return [
+        state.options.revealRoleOnDeath && role
+          ? `${grieving.name} meurt de chagrin. C’était : ${role.name}.`
+          : `${grieving.name} meurt de chagrin.`,
+      ];
+    }
+    if (line.startsWith("L’Ancien est tombé")) {
+      const stillTrue =
+        state.options.revealRoleOnDeath &&
+        state.villagePowersLost &&
+        state.players.some((p) => !p.alive && playerHasRolePower(state, p, "ancien"));
+      return stillTrue ? [line] : [];
+    }
+    return [line];
   });
   if (lines.length === 0) {
     return {
@@ -143,10 +198,100 @@ function resyncAnnouncement(state: GameState): GameState["announcement"] {
       roleId: null,
     };
   }
+  // Le portrait qui accompagne l'annonce suit la même correction que
+  // ses lignes : rôle du condamné corrigé, mort en chaîne ajoutée ou
+  // retirée, échange de la Servante, grâce de l'Idiot.
+  let roleId = announcement.roleId;
+  if (announcement.title === "Le village a tranché") {
+    if (state.voteReveal?.servanteSwap) roleId = "servante";
+    else if (state.voteReveal?.roleId === "idiot") roleId = "idiot";
+    // Grâce via l'Idiot emprunté : portrait du Comédien, jamais celui
+    // de la carte empruntée.
+    else if (
+      state.voteReveal?.roleId === "comedien" &&
+      state.voteReveal.lines.some((l) => l.includes("gracié"))
+    )
+      roleId = "comedien";
+    else {
+      const deathPlayers = state.players.filter((p) =>
+        lines.some((l) => l.startsWith(`On a retrouvé ${p.name} sans vie`)),
+      );
+      const chainCount = lines.filter((l) => l.includes(" meurt de chagrin")).length;
+      roleId =
+        deathPlayers.length === 1 && chainCount === 0 && state.options.revealRoleOnDeath
+          ? (deathPlayers[0]?.roleId ?? null)
+          : null;
+    }
+  }
+  return { ...announcement, lines, roleId };
+}
+
+/**
+ * Resynchronise la page de révélation du vote (table, projection,
+ * écran collectif) après une correction : le rôle du condamné corrigé
+ * à la main doit être celui que la page proclame, prénom et morts en
+ * chaîne compris, et la chute de l'Ancien n'y figure que si elle
+ * tient toujours. Deux pages survivent à un condamné en vie : la
+ * grâce de l'Idiot (il est gracié, donc vivant) ; l'échange de la
+ * Servante, lui, ne révèle jamais la carte du mort, corrigée ou non.
+ * Un condamné réanimé ou absent retire la page.
+ */
+function resyncVoteReveal(state: GameState): GameState["voteReveal"] {
+  const reveal = state.voteReveal;
+  if (!reveal) return null;
+  const player = state.players.find((p) => p.id === reveal.playerId);
+  if (!player) return null;
+  // Grâce de l'Idiot, vrai ou emprunté par le Comédien (portrait du
+  // rôle réel, lignes de grâce) : elle survit à la correction même
+  // une fois l'emprunt éteint à la nuit suivante — le gracié reste
+  // gracié et ne votera plus.
+  const idiotPardoned =
+    player.idiotRevealed &&
+    reveal.lines.some((l) => l.includes("gracié")) &&
+    (reveal.roleId === "idiot" || reveal.roleId === "comedien") &&
+    (playerHasRolePower(state, player, "idiot") || player.roleId === "comedien");
+  if (player.alive && !idiotPardoned) return null;
+  // Morts en chaîne : rôle corrigé suivi, amoureux réanimé retiré.
+  const chainLines = reveal.lines.flatMap((line) => {
+    const grieving = state.players.find((p) => line.startsWith(`${p.name} meurt de chagrin`));
+    if (!grieving) return [line];
+    if (grieving.alive) return [];
+    const role = roleOf(grieving);
+    return [
+      state.options.revealRoleOnDeath && role
+        ? `${grieving.name} meurt de chagrin. C’était : ${role.name}.`
+        : `${grieving.name} meurt de chagrin.`,
+    ];
+  });
+  if (idiotPardoned) {
+    return {
+      ...reveal,
+      name: player.name,
+      roleId: player.roleId === "comedien" ? "comedien" : "idiot",
+      // Un Idiot redevenu Maire par correction ne perd plus sa fonction.
+      lines: chainLines.filter((l) => !(player.isMayor && l.startsWith("Il était Maire"))),
+    };
+  }
+  if (reveal.servanteSwap) {
+    return {
+      ...reveal,
+      name: player.name,
+      roleId: null,
+      lines: chainLines.filter((l) => !l.startsWith("L’Ancien est tombé")),
+    };
+  }
+  const ancienLine = "L’Ancien est tombé : tous les villageois perdent leurs pouvoirs.";
+  const ancienFallen =
+    state.options.revealRoleOnDeath &&
+    state.villagePowersLost &&
+    playerHasRolePower(state, player, "ancien");
+  const lines = chainLines.filter((l) => !l.startsWith("L’Ancien est tombé"));
+  if (ancienFallen) lines.push(ancienLine);
   return {
-    ...announcement,
-    lines,
-    roleId: removedDeath && !lines.some((l) => l.startsWith("On a retrouvé")) ? null : announcement.roleId,
+    ...reveal,
+    name: player.name,
+    roleId: state.options.revealRoleOnDeath ? player.roleId : null,
+    lines: lines.slice(0, 6),
   };
 }
 
@@ -195,7 +340,11 @@ export function sanitizeCorrectedState(state: GameState): GameState {
     ...p,
     isMayor: p.id === mayorId,
     loverId: loverOf.get(p.id) ?? null,
-    idiotRevealed: p.idiotRevealed && playerHasRolePower(state, p, "idiot"),
+    // Gracié via l'Idiot emprunté : la grâce (et la perte du vote)
+    // survit à l'extinction de l'emprunt — seul un rôle corrigé hors
+    // Idiot/Comédien l'efface.
+    idiotRevealed:
+      p.idiotRevealed && (playerHasRolePower(state, p, "idiot") || p.roleId === "comedien"),
   }));
   const withPlayers: GameState = { ...state, players, mayorId };
 
@@ -305,13 +454,28 @@ export function sanitizeCorrectedState(state: GameState): GameState {
     charmedIds: effectiveCharmedIds,
     night,
     crowTargetId: state.crowTargetId && aliveIds.has(state.crowTargetId) ? state.crowTargetId : null,
-    noVoteIds: state.noVoteIds.filter((id) => aliveIds.has(id) && id !== state.doubleVoteId),
-    doubleVoteId: state.doubleVoteId && aliveIds.has(state.doubleVoteId) ? state.doubleVoteId : null,
+    // Désignation du Bouc : l'Idiot gracié ne vote plus, il ne peut
+    // être ni le votant double ni le privé de vote — une désignation
+    // qui le vise (correction, ancien état) s'efface.
+    noVoteIds: state.noVoteIds.filter(
+      (id) => aliveIds.has(id) && id !== state.doubleVoteId && !byId.get(id)?.idiotRevealed,
+    ),
+    doubleVoteId:
+      state.doubleVoteId && aliveIds.has(state.doubleVoteId) && !byId.get(state.doubleVoteId)?.idiotRevealed
+        ? state.doubleVoteId
+        : null,
     sectaireHated,
     enfantModeleId: hasEnfant && modele && !playerHasRolePower(state, modele, "enfant_sauvage")
       ? modele.id
       : null,
     comedienBorrowedRoleId: hasComedien ? state.comedienBorrowedRoleId : null,
+    // Rôle renouvelé de la Servante : sans titulaire en vie de ce rôle,
+    // le renouvellement n'a plus d'objet et s'efface.
+    renewedFirstNightRoleId:
+      state.renewedFirstNightRoleId &&
+      state.players.some((p) => p.alive && roleOf(p)?.id === state.renewedFirstNightRoleId)
+        ? state.renewedFirstNightRoleId
+        : null,
     // Protection de la veille : sans Salvateur dans la partie, ou si le
     // protégé est mort, la restriction « pas deux nuits de suite » ne
     // doit pas suivre un futur Salvateur.
@@ -323,10 +487,12 @@ export function sanitizeCorrectedState(state: GameState): GameState {
         : null,
     lastNightDeaths: state.lastNightDeaths.filter((id) => byId.get(id)?.alive === false),
     rustDeathIds: state.rustDeathIds.filter((id) => byId.get(id)?.alive === false),
-    voteReveal:
-      state.voteReveal && byId.get(state.voteReveal.playerId)?.alive ? null : state.voteReveal,
+    // Page de révélation du vote : resynchronisée ci-dessous avec
+    // l'annonce (rôle corrigé, Idiot gracié en vie, réanimation).
+    voteReveal: state.voteReveal,
   };
-  return { ...cleaned, announcement: resyncAnnouncement(cleaned) };
+  const withReveal: GameState = { ...cleaned, voteReveal: resyncVoteReveal(cleaned) };
+  return { ...withReveal, announcement: resyncAnnouncement(withReveal) };
 }
 
 /**
@@ -367,14 +533,32 @@ export function finishCorrection(state: GameState): GameState {
   ) {
     return gameOver(s, "ange");
   }
-  const fallback = s.chainFrom === "vote" ? "night" : "debate";
+  const fallback = s.chainFrom === "vote" || s.chainFrom === "vote_resume" ? "night" : "debate";
+  // Tir sans cible (plus aucun vivant) ou succession sans successeur
+  // possible (ne reste que l'Idiot gracié) : terminer proprement via
+  // l'enchaînement ordinaire plutôt que bloquer sur l'écran.
+  if (s.phase === "hunter_shot" && !s.players.some((p) => p.alive)) {
+    return continueFlow({ ...s, pendingHunterId: null, pendingHunterIds: [] }, fallback);
+  }
+  if (s.phase === "mayor_succession" && !s.players.some(isMayorSuccessorEligible)) {
+    return continueFlow({ ...s, pendingMayorDeath: false, mayorId: null }, fallback);
+  }
   if (s.phase === "hunter_shot" && !s.pendingHunterId) return continueFlow(s, fallback);
   if (s.phase === "mayor_succession" && s.mayorId) return continueFlow(s, fallback);
   if (
     (s.phase === "dawn" || s.phase === "day_debate" || s.phase === "day_vote") &&
     s.pendingHunterId
   ) {
-    return { ...s, phase: "hunter_shot", chainFrom: s.chainFrom ?? "dawn", announcement: null };
+    // Correction en plein vote (le Maire ou le Chasseur tombe pendant
+    // le comptage, second vote du Juge compris) : le tir s'intercale,
+    // puis l'enchaînement revient au vote interrompu (vote_resume)
+    // au lieu de filer vers la nuit comme si le vote avait eu lieu.
+    return {
+      ...s,
+      phase: "hunter_shot",
+      chainFrom: s.phase === "day_vote" ? "vote_resume" : (s.chainFrom ?? "dawn"),
+      announcement: null,
+    };
   }
   // Le verdict avant la succession, comme dans continueFlow : une
   // correction qui termine la partie (dernier loup éliminé, parité…)
@@ -389,7 +573,12 @@ export function finishCorrection(state: GameState): GameState {
     s.pendingMayorDeath &&
     !s.pendingHunterId
   ) {
-    return { ...s, phase: "mayor_succession", chainFrom: s.chainFrom ?? "dawn" };
+    // Même reprise : succession ouverte en plein vote, on y revient.
+    return {
+      ...s,
+      phase: "mayor_succession",
+      chainFrom: s.phase === "day_vote" ? "vote_resume" : (s.chainFrom ?? "dawn"),
+    };
   }
   return s;
 }
@@ -397,6 +586,62 @@ export function finishCorrection(state: GameState): GameState {
 export function PlayersPanel({ game, save, active = true }: { game: GameState; save: Save; active?: boolean }) {
   const [winnerPick, setWinnerPick] = useState<NonNullable<GameState["winner"]>>("village");
   const [renaming, setRenaming] = useState(false);
+  // Confirmations en deux touchers pour les deux actions lourdes de
+  // ce panneau : « Éliminer » (le bouton devient « Réanimer » au même
+  // endroit — un double-toucher éliminait puis réanimait, ou tombait
+  // sur l'écran Chasseur/succession) et « Déclarer la fin »
+  // (vainqueur par défaut « village »). Premier toucher : armement
+  // nommant la cible / le vainqueur choisi ; second : confirmation.
+  // Désarmement comme la suppression de note du journal : 8 s, Échap,
+  // passage en arrière-plan, changement de cible ou de vainqueur.
+  // « Réanimer » reste en un toucher.
+  const [confirmEliminateId, setConfirmEliminateId] = useState<string | null>(null);
+  const [confirmWinnerPick, setConfirmWinnerPick] = useState<NonNullable<GameState["winner"]> | null>(null);
+  const disarmConfirmations = () => {
+    setConfirmEliminateId(null);
+    setConfirmWinnerPick(null);
+  };
+  useEffect(() => {
+    if (!confirmEliminateId && !confirmWinnerPick) return;
+    const t = window.setTimeout(disarmConfirmations, 8000);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("input, textarea, select")) return;
+      disarmConfirmations();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      window.clearTimeout(t);
+      document.removeEventListener("keydown", onKey);
+    };
+    // disarmConfirmations ne lit que les setters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [confirmEliminateId, confirmWinnerPick]);
+  useDisarmOnHide(confirmEliminateId !== null || confirmWinnerPick !== null, disarmConfirmations);
+  // Onglet devenu inactif (panneau resté monté derrière les autres) ou
+  // phase changée (la projection a avancé) : l'armement ne survit pas,
+  // sinon le retour sur l'onglet retrouvait un « Confirmer » armé
+  // depuis longtemps, à un toucher de l'irréversible.
+  const prevPhaseRef = useRef(game.phase);
+  useEffect(() => {
+    const phaseChanged = prevPhaseRef.current !== game.phase;
+    prevPhaseRef.current = game.phase;
+    if (!active || phaseChanged) disarmConfirmations();
+    // disarmConfirmations ne lit que les setters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, game.phase]);
+  // Cible armée morte entre-temps (autre écran, correction) ou partie
+  // terminée : l'armement ne doit pas attendre un retour à la vie.
+  useEffect(() => {
+    if (
+      confirmEliminateId &&
+      (game.phase === "game_over" || !game.players.some((p) => p.id === confirmEliminateId && p.alive))
+    ) {
+      setConfirmEliminateId(null);
+    }
+    if (confirmWinnerPick && game.phase === "game_over") setConfirmWinnerPick(null);
+  }, [confirmEliminateId, confirmWinnerPick, game.phase, game.players]);
   if (!active) return null;
   const finished = game.phase === "game_over";
   const setupPhase =
@@ -418,6 +663,15 @@ export function PlayersPanel({ game, save, active = true }: { game: GameState; s
       save(
         finishCorrection({
           ...game,
+          // Réanimer le condamné (ou le Maire) pendant le tir du
+          // Chasseur ou la succession qui suivait le vote : le vote
+          // est à refaire, l'enchaînement y revient (vote_resume)
+          // au lieu de filer vers la nuit sur une élimination annulée.
+          chainFrom:
+            (game.phase === "hunter_shot" || game.phase === "mayor_succession") &&
+            game.chainFrom === "vote"
+              ? "vote_resume"
+              : game.chainFrom,
           players: game.players.map((x) => (x.id === p.id ? { ...x, alive: true, deathCause: null } : x)),
           journal: journal(game, `${p.name} est ramené à la vie par le narrateur.`),
         }),
@@ -605,10 +859,10 @@ export function PlayersPanel({ game, save, active = true }: { game: GameState; s
             const charmed = game.charmedIds.includes(p.id);
             return (
               <li key={p.id} className={`rounded-2xl border px-3.5 py-3 ${p.alive ? "border-[var(--border)] bg-[var(--surface-2)]" : "border-transparent bg-black/30"}`}>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3">
                   <span className="w-5 shrink-0 text-center text-sm text-[var(--dim)]" aria-hidden>{seatIndex + 1}</span>
                   <RolePortrait roleId={p.roleId} camp={role?.camp ?? "village"} dimmed={!p.alive} />
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-[7.5rem] flex-1">
                     <p className={`font-display text-[17px] leading-tight [overflow-wrap:anywhere] ${p.alive ? "" : "text-[var(--dim)] line-through"}`}>
                       {p.name}
                       {role && <span className="ml-2 text-[14px] not-italic text-[var(--dim)] no-underline">{role.name}</span>}
@@ -641,8 +895,10 @@ export function PlayersPanel({ game, save, active = true }: { game: GameState; s
                       {charmed && p.alive && (
                         <span className="text-[#cdbcf2]">· Charmé par le Joueur de Flûte</span>
                       )}
-                      {p.roleId === "idiot" && p.idiotRevealed && (
-                        <span className="text-[#cdbcf2]">· Idiot révélé : gracié, ne vote plus</span>
+                      {(p.roleId === "idiot" || p.roleId === "comedien") && p.idiotRevealed && (
+                        <span className="text-[#cdbcf2]">
+                          · {p.roleId === "comedien" ? "Gracié (Idiot emprunté)" : "Idiot révélé"} : ne vote plus
+                        </span>
                       )}
                       {effectiveSectaireHatedIds(game).includes(p.id) && (
                         <span className="text-[#cdbcf2]">· Dans le groupe détesté du Sectaire</span>
@@ -652,15 +908,49 @@ export function PlayersPanel({ game, save, active = true }: { game: GameState; s
                       )}
                     </p>
                   </div>
+                  {/* En préparation, pas de bouton « Éliminer » du tout :
+                      la raison n'existait qu'en title, invisible au
+                      doigt et au lecteur d'écran. */}
+                  {!(setupPhase && p.alive) && (
                   <button
                     type="button"
-                    disabled={finished || (setupPhase && p.alive)}
-                    title={setupPhase && p.alive ? "La partie n’a pas commencé : personne à éliminer pour l’instant." : undefined}
-                    onClick={() => toggleAlive(p)}
-                    className={`shrink-0 rounded-lg border px-2.5 py-2 text-[13px] disabled:opacity-35 ${p.alive ? "border-[var(--blood)] text-[#e88a80]" : "border-emerald-700 text-emerald-300"}`}
+                    disabled={finished}
+                    data-advance-guard={p.alive && confirmEliminateId === p.id ? "" : undefined}
+                    onClick={() => {
+                      if (!p.alive) {
+                        // Réanimer reste en un toucher.
+                        setConfirmEliminateId(null);
+                        toggleAlive(p);
+                        return;
+                      }
+                      if (confirmEliminateId !== p.id) {
+                        // Premier toucher : armement nommant la cible.
+                        // Le garde avale le second toucher d'un
+                        // double-toucher, qui confirmerait sinon à la
+                        // place du narrateur.
+                        // Armer l'un désarme l'autre : jamais deux
+                        // confirmations armées en même temps.
+                        setConfirmWinnerPick(null);
+                        setConfirmEliminateId(p.id);
+                        armAdvanceGuard();
+                        return;
+                      }
+                      if (!claimAdvance()) return;
+                      setConfirmEliminateId(null);
+                      toggleAlive(p);
+                      // L'écran suivant (Chasseur, succession…) ne
+                      // doit pas recevoir le toucher de trop.
+                      armAdvanceGuard();
+                    }}
+                    className={`ml-auto max-w-full shrink-0 rounded-lg border px-2.5 py-2 text-[13px] [overflow-wrap:anywhere] disabled:opacity-35 ${p.alive ? "border-[var(--blood)] text-[#e88a80]" : "border-emerald-700 text-emerald-300"} ${p.alive && confirmEliminateId === p.id ? "bg-[#3d1712] font-semibold text-[#f0b3aa]" : ""}`}
                   >
-                    {p.alive ? "Éliminer" : "Réanimer"}
+                    {p.alive
+                      ? confirmEliminateId === p.id
+                        ? `Confirmer l’élimination de ${p.name} ?`
+                        : "Éliminer"
+                      : "Réanimer"}
                   </button>
+                  )}
                 </div>
                 <div className="mt-2 flex flex-wrap items-center gap-2">
                   {!finished && (
@@ -669,14 +959,14 @@ export function PlayersPanel({ game, save, active = true }: { game: GameState; s
                       <SeatOrderButtons game={game} player={p} index={seatIndex} save={save} />
                     </span>
                   )}
-                  <label className="flex items-center gap-1.5 text-[13px] text-[var(--dim)]">
+                  <label className="flex min-w-0 max-w-full items-center gap-1.5 text-[13px] text-[var(--dim)]">
                     Rôle
                     <select
                       aria-label={`Rôle de ${p.name}`}
                       value={p.roleId ?? ""}
                       disabled={finished}
                       onChange={(e) => changeRole(p, e.target.value || null)}
-                      className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-base text-[var(--text)] disabled:opacity-35"
+                      className="min-w-0 max-w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-base text-[var(--text)] disabled:opacity-35"
                     >
                       <option value="">— aucun —</option>
                       {/* Rôles retirés des nouvelles parties (Pyromane) :
@@ -687,15 +977,19 @@ export function PlayersPanel({ game, save, active = true }: { game: GameState; s
                       ))}
                     </select>
                   </label>
-                  <button
-                    type="button"
-                    disabled={finished || (!p.isMayor && !p.alive)}
-                    title={!p.isMayor && !p.alive ? "Un joueur éliminé ne peut pas devenir Maire." : undefined}
-                    onClick={() => toggleMayor(p)}
-                    className="rounded-lg border border-[var(--border)] px-2.5 py-1.5 text-[13px] disabled:opacity-35"
-                  >
-                    {p.isMayor ? "Retirer le mayorat" : "Nommer Maire"}
-                  </button>
+                  {/* Pas de « Nommer Maire » sur un éliminé (la raison
+                      n'existait qu'en title) ; « Retirer le mayorat »
+                      reste si le Maire mort porte encore la fonction. */}
+                  {(p.isMayor || p.alive) && (
+                    <button
+                      type="button"
+                      disabled={finished}
+                      onClick={() => toggleMayor(p)}
+                      className="rounded-lg border border-[var(--border)] px-2.5 py-1.5 text-[13px] disabled:opacity-35"
+                    >
+                      {p.isMayor ? "Retirer le mayorat" : "Nommer Maire"}
+                    </button>
+                  )}
                   {p.loverId && !finished && (
                     <button
                       type="button"
@@ -777,18 +1071,53 @@ export function PlayersPanel({ game, save, active = true }: { game: GameState; s
             title="Terminer la partie manuellement"
             sub="Pour les fins que l’application ne détecte pas seule (accord entre joueurs, cas limites des Amoureux ou du Sectaire…), déclare le vainqueur :"
           />
-          <div className="mt-3 flex flex-wrap items-center gap-2">
+          <div className="mt-3 flex min-w-0 flex-wrap items-center gap-2">
             <select
               aria-label="Vainqueur déclaré"
               value={winnerPick}
-              onChange={(e) => setWinnerPick(e.target.value as NonNullable<GameState["winner"]>)}
-              className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-[var(--text)]"
+              onChange={(e) => {
+                // Changer de vainqueur désarme la confirmation.
+                setWinnerPick(e.target.value as NonNullable<GameState["winner"]>);
+                setConfirmWinnerPick(null);
+              }}
+              className="min-w-0 max-w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-[var(--text)]"
             >
               {(["village", "loups", "amoureux", "ange", "joueur_de_flute", "loup_blanc", "sectaire", "aucun"] as const).map((w) => (
                 <option key={w} value={w}>{winnerLabel(w)}</option>
               ))}
             </select>
-            <GhostButton guarded danger onClick={() => save(gameOver(game, winnerPick))}>Déclarer la fin</GhostButton>
+            <GhostButton
+              guarded
+              danger
+              onClick={() => {
+                if (confirmWinnerPick !== winnerPick) {
+                  // Premier toucher : armement nommant le vainqueur
+                  // choisi (le garde du bouton avale le double-toucher).
+                  setConfirmEliminateId(null);
+                  setConfirmWinnerPick(winnerPick);
+                  return;
+                }
+                setConfirmWinnerPick(null);
+                save(gameOver(game, winnerPick));
+              }}
+            >
+              {confirmWinnerPick === winnerPick
+                ? winnerPick === "aucun"
+                  ? "Confirmer : aucun vainqueur ?"
+                  : `Déclarer la victoire ${
+                      {
+                        village: "du Village",
+                        loups: "des Loups-Garous",
+                        amoureux: "des Amoureux",
+                        ange: "de l’Ange",
+                        joueur_de_flute: "du Joueur de Flûte",
+                        loup_blanc: "du Loup-Garou Blanc",
+                        sectaire: "du Sectaire",
+                        aucun: "",
+                      }[winnerPick]
+                    } ?`
+                : "Déclarer la fin"}
+            </GhostButton>
           </div>
         </section>
       )}
@@ -818,6 +1147,17 @@ function PinSettings() {
   const [current, setCurrent] = useState("");
   const [value, setValue] = useState("");
   const [msg, setMsg] = useState("");
+  const [msgIsError, setMsgIsError] = useState(false);
+  // Code créé / changé / réinitialisé depuis un autre onglet du même
+  // appareil : le panneau le voit sans rechargement (et la validation
+  // ci-dessous relit de toute façon le code à jour, jamais une copie).
+  useEffect(
+    () =>
+      subscribeScreenLock(() => {
+        setHasPin(getScreenPin() !== null);
+      }),
+    [],
+  );
   return (
     <div className="mt-4 rounded-2xl border border-[var(--border)] bg-black/25 p-4">
       <p className="flex items-center gap-2 text-[15px] font-medium">
@@ -832,24 +1172,38 @@ function PinSettings() {
         className="mt-3 flex flex-wrap gap-2"
         onSubmit={(e) => {
           e.preventDefault();
-          if (hasPin && current !== getScreenPin()) {
+          const existingPin = getScreenPin();
+          if (existingPin !== null && current !== existingPin) {
+            setHasPin(true);
+            setMsgIsError(true);
             setMsg("Entre d’abord ton code actuel pour le changer.");
             return;
           }
           if (!/^\d{4}$/.test(value)) {
+            setMsgIsError(true);
             setMsg("Le code doit comporter exactement 4 chiffres.");
             return;
           }
+          setMsgIsError(false);
           setScreenPin(value);
           setCurrent("");
           setHasPin(true);
           setValue("");
-          setMsg("Code enregistré sur cet appareil.");
+          setMsg(
+            isScreenPinPersisted()
+              ? "Code enregistré sur cet appareil."
+              : "Code enregistré pour cette session seulement : ce navigateur refuse de le conserver (navigation privée ?), fermer l’application lèvera le verrouillage.",
+          );
         }}
       >
         {hasPin && (
-          <input
-            aria-label="Code actuel à 4 chiffres"
+          <div className="min-w-[7rem] flex-1">
+            <label htmlFor="pin-current" className="font-sc mb-1 block text-[12px] uppercase text-[var(--dim)]">
+              Code actuel
+            </label>
+            <input
+              id="pin-current"
+              aria-describedby={msgIsError ? "pin-msg" : undefined}
             value={current}
             onChange={(e) => setCurrent(e.target.value.replace(/\D/g, "").slice(0, 4))}
             inputMode="numeric"
@@ -859,12 +1213,18 @@ function PinSettings() {
             autoCorrect="off"
             spellCheck={false}
             enterKeyHint="done"
-            placeholder="Actuel"
-            className="min-w-[7rem] flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-center tracking-[0.3em] text-[var(--text)] placeholder:tracking-normal placeholder:text-[var(--dim)]"
-          />
+              placeholder="Actuel"
+              className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-center tracking-[0.3em] text-[var(--text)] placeholder:tracking-normal placeholder:text-[var(--dim)]"
+            />
+          </div>
         )}
-        <input
-          aria-label="Nouveau code à 4 chiffres"
+        <div className="min-w-[7rem] flex-1">
+          <label htmlFor="pin-new" className="font-sc mb-1 block text-[12px] uppercase text-[var(--dim)]">
+            {hasPin ? "Nouveau code" : "Code à 4 chiffres"}
+          </label>
+          <input
+            id="pin-new"
+            aria-describedby={msgIsError ? "pin-msg" : undefined}
           value={value}
           onChange={(e) => setValue(e.target.value.replace(/\D/g, "").slice(0, 4))}
           inputMode="numeric"
@@ -874,14 +1234,19 @@ function PinSettings() {
           autoCorrect="off"
           spellCheck={false}
           enterKeyHint="done"
-          placeholder="4 chiffres"
-          className="min-w-[7rem] flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-center tracking-[0.3em] text-[var(--text)] placeholder:tracking-normal placeholder:text-[var(--dim)]"
-        />
-        <button type="submit" className="min-w-[10rem] flex-1 rounded-xl bg-[var(--accent)] px-4 py-2.5 font-semibold text-[var(--on-accent)]">
+            placeholder="4 chiffres"
+            className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-center tracking-[0.3em] text-[var(--text)] placeholder:tracking-normal placeholder:text-[var(--dim)]"
+          />
+        </div>
+        <button type="submit" className="min-w-[10rem] flex-1 self-end rounded-xl bg-[var(--accent)] px-4 py-2.5 font-semibold text-[var(--on-accent)]">
           {hasPin ? "Changer le code" : "Définir le code"}
         </button>
       </form>
-      {msg && <p role="status" className="mt-2 text-sm text-[var(--dim)]">{msg}</p>}
+      {msg && (
+        <p id="pin-msg" role={msgIsError ? "alert" : "status"} className={`mt-2 text-sm ${msgIsError ? "text-[#e88a80]" : "text-[var(--dim)]"}`}>
+          {msg}
+        </p>
+      )}
     </div>
   );
 }
@@ -890,7 +1255,8 @@ function PinSettings() {
     freshest saved state, so pinning never rolls back a turn the
     projection screen just played (and is never rolled back by one). */
 export type PinPatch = {
-  manualImage: string | null;
+  /** Absent = image épinglée préservée telle quelle. */
+  manualImage?: string | null;
   scene?: Scene;
   sceneText?: string;
   announcement?: GameState["announcement"];
@@ -928,6 +1294,10 @@ export function ProjectionPanel({
   const [annTitle, setAnnTitle] = useState("");
   const [annLines, setAnnLines] = useState("");
   const [placing, setPlacing] = useState(false);
+  // Retour visible après un changement de mode qui retire l'image
+  // épinglée et réinitialise le décor : dit dans le panneau, pas subi
+  // en silence (le retrait anti-orphelin, lui, reste).
+  const [modeStatus, setModeStatus] = useState("");
   // Caché derrière un autre onglet : ne rien rendre (la galerie et ses
   // 38 images attendront d'être regardées), l'état ci-dessus survit.
   if (!active) return null;
@@ -953,16 +1323,39 @@ export function ProjectionPanel({
           title="Comment le village est montré"
           sub="Tu peux changer de mode en cours de partie : l’écran collectif basculera aussitôt, sans rien perdre de l’histoire. En « sans écran » ou « un seul appareil », un écran de projection resté ouvert se met en pause nette — plus aucun prénom, annonce ni révélation au tableau — et reprendra de lui-même si tu rebascule vers un mode projeté."
         />
-        <div role="radiogroup" aria-label="Mode d’affichage de la partie" className="mt-4 grid grid-cols-1 gap-2 min-[480px]:grid-cols-2">
+        <div role="group" aria-label="Mode d’affichage de la partie" className="mt-4 grid grid-cols-1 gap-2 min-[480px]:grid-cols-2">
           {modeOptions.map((m) => {
             const selected = game.options.displayMode === m.id;
             return (
               <button
                 key={m.id}
                 type="button"
-                role="radio"
-                aria-checked={selected}
-                onClick={() => save({ ...game, options: { ...game.options, displayMode: m.id } })}
+                aria-pressed={selected}
+                onClick={() => {
+                  const pinned = galleryImage(game.manualImage);
+                  const stripsPin = m.id === "table" || m.id === "sans_ecran";
+                  if (m.id !== game.options.displayMode && stripsPin) {
+                    setModeStatus(
+                      pinned
+                        ? `Mode « ${m.label} » : l’image épinglée (${pinned.label}) a été retirée et le décor réinitialisé sur celui de la phase.`
+                        : `Mode « ${m.label} » : le décor a été réinitialisé sur celui de la phase.`,
+                    );
+                  } else if (m.id !== game.options.displayMode) {
+                    setModeStatus("");
+                  }
+                  save({
+                    ...game,
+                    options: { ...game.options, displayMode: m.id },
+                    // La galerie ne s'applique ni sur la table ni sans
+                    // écran : basculer vers ces modes retire l'image
+                    // épinglée (et rend son décor à la phase), au lieu
+                    // de la laisser orpheline réapparaître — portrait
+                    // secret compris — au retour en projection.
+                    ...(m.id === "table" || m.id === "sans_ecran"
+                      ? { manualImage: null, scene: sceneForPhase(game) }
+                      : {}),
+                  });
+                }}
                 className={`flex items-center gap-2.5 rounded-2xl border px-3.5 py-3 text-left transition active:scale-[0.99] ${
                   selected
                     ? "border-[var(--accent)] bg-[#2b2110] shadow-[0_0_0_1px_var(--accent)]"
@@ -983,11 +1376,33 @@ export function ProjectionPanel({
             );
           })}
         </div>
+                {modeStatus && (
+          <p role="status" className="mt-3 rounded-xl border border-[#6d5c2e] bg-[#2b2110] px-3.5 py-2.5 text-sm leading-relaxed text-[#eec27a]">
+            {modeStatus}
+          </p>
+        )}
         {game.options.displayMode === "sans_ecran" && (
           <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
             Sans écran, tu annonces tout à voix haute et l’application reste ton carnet secret. Cet onglet reste
             accessible pour rebasculer vers un mode projeté quand tu veux.
           </p>
+        )}
+        {noScreen && galleryImage(game.manualImage) && (
+          <div className="mt-3 flex items-center gap-3 rounded-2xl border border-[var(--accent)] bg-[#2b2110] px-3.5 py-3">
+            <p className="min-w-0 flex-1 text-sm leading-snug text-[#ffe9ad]">
+              Une image de galerie (<strong className="font-display text-[15px]">{galleryImage(game.manualImage)?.label}</strong>)
+              restait épinglée d’un mode projeté : sans écran, elle ne s’affiche nulle part, mais elle
+              réapparaîtrait au retour en projection.
+            </p>
+            <button
+              type="button"
+              onClick={() => pinSave({ manualImage: null })}
+              className="flex shrink-0 items-center gap-1.5 rounded-lg border border-[#c9a24b]/60 px-3 py-2 text-sm font-medium text-[#ffe9ad] transition active:scale-[0.97]"
+            >
+              <X size={15} aria-hidden />
+              Retirer
+            </button>
+          </div>
         )}
       </section>
 
@@ -1038,18 +1453,24 @@ export function ProjectionPanel({
         )}
         {!noScreen && (
         <form
-          className="mt-4 flex gap-2"
+          className="mt-4"
           onSubmit={(e) => {
             e.preventDefault();
             // Le focus reste au champ : publier puis ajuster la phrase
             // ne referme pas le clavier entre les deux.
             phraseInputRef.current?.focus();
-            pinSave({ sceneText: text, announcement: null, voteReveal: null, manualImage: null });
+            // Publier la phrase ne touche à rien d'autre : annonce en
+            // cours, révélation du vote et image épinglée restent.
+            pinSave({ sceneText: text });
           }}
         >
+          <label htmlFor="scene-text" className="font-sc mb-1 block text-[12px] uppercase text-[var(--dim)]">
+            Phrase d’ambiance
+          </label>
+          <div className="flex gap-2">
           <input
+            id="scene-text"
             ref={phraseInputRef}
-            aria-label="Texte affiché sur la projection"
             value={text}
             onChange={(e) => setText(truncateUtf16(e.target.value, 300))}
             maxLength={300}
@@ -1061,22 +1482,44 @@ export function ProjectionPanel({
           <button type="submit" className="shrink-0 rounded-xl bg-[var(--accent)] px-4 py-2.5 font-semibold text-[var(--on-accent)]">
             Publier
           </button>
+          </div>
         </form>
         )}
       </section>
 
-      {!noScreen && (
+      {tableMode && galleryImage(game.manualImage) && (
+      <section className="panel texture-grain p-5">
+        <div className="flex items-center gap-3 rounded-2xl border border-[var(--accent)] bg-[#2b2110] px-3.5 py-3">
+          <SafeImage src={galleryImage(game.manualImage)?.thumbSrc ?? ""} alt="" loading="lazy" className="h-11 w-11 shrink-0 rounded-lg bg-[#1d1836] object-cover" />
+          <p className="min-w-0 flex-1 text-sm leading-snug text-[#ffe9ad]">
+            Une image de galerie (<strong className="font-display text-[15px]">{galleryImage(game.manualImage)?.label}</strong>)
+            restait épinglée d’un mode projeté : sur la table, c’est le village vivant qui occupe l’écran,
+            mais elle réapparaîtrait au retour en projection.
+          </p>
+          <button
+            type="button"
+            onClick={() => pinSave({ manualImage: null })}
+            className="flex shrink-0 items-center gap-1.5 rounded-lg border border-[#c9a24b]/60 px-3 py-2 text-sm font-medium text-[#ffe9ad] transition active:scale-[0.97]"
+          >
+            <X size={15} aria-hidden />
+            Retirer
+          </button>
+        </div>
+      </section>
+      )}
+
+      {!noScreen && !tableMode && (
       <section className="panel texture-grain p-5">
         <PanelHead
           kicker="La galerie"
           title="Toutes les images, à afficher quand tu veux"
-          sub="Les images projetables sont là, en un seul endroit : les décors du village — jour, nuit, loups, Voyante, Sorcière, aube et vote — et les portraits des 31 personnages. Touche un décor pour régler la scène du village et l’épingler aussitôt en plein écran sur la projection ; touche un portrait pour l’afficher en grande planche gravée. L’image reste jusqu’à ce que tu la retires ; les annonces et les tours de jeu continuent de s’afficher par-dessus. Attention : un portrait projeté se voit de tous — ne l’affiche que lorsque le village peut le regarder. En mode « Projecteur sur la table », la galerie ne s’applique pas : c’est le village vivant qui occupe la table (les annonces, elles, s’y affichent toujours)."
+          sub="Les images projetables sont là, en un seul endroit : les décors du village — jour, nuit, loups, Voyante, Sorcière, aube et vote — et les portraits des 31 personnages. Touche un décor pour régler la scène du village et l’épingler aussitôt en plein écran sur la projection ; touche un portrait pour l’afficher en grande planche gravée. L’image reste jusqu’à ce que tu la retires ; les annonces et les tours de jeu continuent de s’afficher par-dessus. Attention : un portrait projeté se voit de tous — ne l’affiche que lorsque le village peut le regarder."
         />
         {(() => {
           const current = galleryImage(game.manualImage);
           return current ? (
             <div className="mt-4 flex items-center gap-3 rounded-2xl border border-[var(--accent)] bg-[#2b2110] px-3.5 py-3">
-              <SafeImage src={current.src} alt="" loading="lazy" className="h-11 w-11 shrink-0 rounded-lg bg-[#1d1836] object-cover" />
+              <SafeImage src={current.thumbSrc} alt="" loading="lazy" className="h-11 w-11 shrink-0 rounded-lg bg-[#1d1836] object-cover" />
               <p className="min-w-0 flex-1 text-sm leading-snug text-[#ffe9ad]">
                 Sur la projection en ce moment : <strong className="font-display text-[15px]">{current.label}</strong>
               </p>
@@ -1119,7 +1562,7 @@ export function ProjectionPanel({
                 }`}
               >
                 <span className="relative block aspect-[16/9] overflow-hidden bg-[#1d1836]">
-                  <SafeImage src={g.src} alt="" loading="lazy" className="h-full w-full object-cover transition duration-500 group-hover:scale-105" />
+                  <SafeImage src={g.thumbSrc} alt="" loading="lazy" className="h-full w-full object-cover transition duration-500 group-hover:scale-105" />
                   {active && <span aria-hidden className="absolute inset-0 ring-2 ring-inset ring-[#e3c169]/70" />}
                 </span>
                 <span className={`font-sc flex items-center gap-1 px-2.5 py-1.5 text-[13px] leading-tight ${active ? "bg-[#2b2110] font-semibold text-[#ffe9ad]" : "bg-[var(--surface-2)] text-[var(--text)]"}`}>
@@ -1154,7 +1597,7 @@ export function ProjectionPanel({
                 }`}
               >
                 <span className="relative block aspect-[16/9] overflow-hidden bg-[#1d1836]">
-                  <SafeImage src={day.src} alt="" loading="lazy" className="h-full w-full object-cover transition duration-500 group-hover:scale-105" />
+                  <SafeImage src={day.thumbSrc} alt="" loading="lazy" className="h-full w-full object-cover transition duration-500 group-hover:scale-105" />
                   {active && <span aria-hidden className="absolute inset-0 ring-2 ring-inset ring-[#e3c169]/70" />}
                 </span>
                 <span className={`font-sc flex items-center gap-1 px-2.5 py-1.5 text-[13px] leading-tight ${active ? "bg-[#2b2110] font-semibold text-[#ffe9ad]" : "bg-[var(--surface-2)] text-[var(--text)]"}`}>
@@ -1183,7 +1626,7 @@ export function ProjectionPanel({
                 }`}
               >
                 <span className="relative block aspect-square overflow-hidden bg-[#1d1836]">
-                  <SafeImage src={g.src} alt="" loading="lazy" className="h-full w-full object-cover transition duration-500 group-hover:scale-105" />
+                  <SafeImage src={g.thumbSrc} alt="" loading="lazy" className="h-full w-full object-cover transition duration-500 group-hover:scale-105" />
                   {active && <span aria-hidden className="absolute inset-0 ring-2 ring-inset ring-[#e3c169]/70" />}
                 </span>
                 <span className={`flex items-center justify-center gap-0.5 px-1.5 py-1.5 text-center text-[11px] leading-tight ${active ? "bg-[#2b2110] font-semibold text-[#ffe9ad]" : "bg-[var(--surface-2)] text-[var(--text)]"}`}>
@@ -1205,36 +1648,76 @@ export function ProjectionPanel({
           sub="Affiche un titre immense sur la projection (révélation, événement spécial…)."
         />
         <div className="mt-3 space-y-2.5">
-          <input
-            aria-label="Titre de l’annonce"
+          <div>
+            <label htmlFor="ann-title" className="font-sc mb-1 block text-[12px] uppercase text-[var(--dim)]">
+              Titre de l’annonce
+            </label>
+            <input
+              id="ann-title"
             value={annTitle}
             onChange={(e) => setAnnTitle(truncateUtf16(e.target.value, 120))}
             maxLength={120}
             autoCapitalize="sentences"
             enterKeyHint="next"
-            placeholder="Titre de l’annonce…"
-            className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-[var(--text)] placeholder:text-[var(--dim)]"
-          />
-          <textarea
-            aria-label="Lignes de l’annonce, une par ligne"
+              placeholder="Titre de l’annonce…"
+              className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-[var(--text)] placeholder:text-[var(--dim)]"
+            />
+          </div>
+          <div>
+            <label htmlFor="ann-lines" className="font-sc mb-1 block text-[12px] uppercase text-[var(--dim)]">
+              Lignes de l’annonce, une par ligne
+            </label>
+            <textarea
+              id="ann-lines"
             value={annLines}
             onChange={(e) => setAnnLines(truncateUtf16(e.target.value, 600))}
             rows={3}
             maxLength={600}
             autoCapitalize="sentences"
             placeholder={"Une ligne par phrase…\nPar exemple : Léa a été retrouvée sans vie."}
-            className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-[var(--text)] placeholder:text-[var(--dim)]"
-          />
+              className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-[var(--text)] placeholder:text-[var(--dim)]"
+            />
+          </div>
+          {(() => {
+            // Coupe à la publication : 6 lignes, 200 caractères par
+            // ligne. Dite dès le dépassement, comptée à l'approche —
+            // jamais une fin d'annonce perdue en silence.
+            const lines = annLines.split("\n").map((l) => l.trim()).filter(Boolean);
+            const longest = lines.reduce((m, l) => Math.max(m, l.length), 0);
+            if (lines.length > 6 || longest > 200) {
+              return (
+                <p role="alert" className="rounded-xl border border-[#6d5c2e] bg-[#2b2110] px-3.5 py-2.5 text-sm leading-relaxed text-[#eec27a]">
+                  6 lignes maximum, 200 caractères par ligne : la fin ne s’affichera pas
+                  ({lines.length} {lines.length > 1 ? "lignes" : "ligne"}, plus longue ligne {longest} caractères).
+                </p>
+              );
+            }
+            if (lines.length >= 5 || longest >= 160) {
+              return (
+                <p role="status" className="text-sm text-[var(--dim)]">
+                  {lines.length} / 6 lignes · plus longue ligne {longest} / 200 caractères.
+                </p>
+              );
+            }
+            return null;
+          })()}
+          {game.voteReveal && (
+            <p role="status" className="text-sm leading-relaxed text-[var(--dim)]">
+              La révélation du vote est encore affichée devant : publier ou retirer l’annonce ne la
+              retire pas — l’annonce paraîtra quand la révélation sera masquée.
+            </p>
+          )}
           <div className="flex flex-wrap gap-2">
             <GhostButton
               disabled={!annTitle.trim()}
               onClick={() =>
                 save({
                   ...game,
-                  // La proclamation remplace aussi la révélation de
-                  // vote encore affichée sur la table, qui la
-                  // recouvrirait sinon.
-                  voteReveal: null,
+                  // La révélation du vote encore affichée est
+                  // préservée : elle tient l'écran public, et cette
+                  // annonce (titre libre, pas une révélation) paraît
+                  // quand la révélation est masquée. Le statut
+                  // ci-dessus le dit au narrateur.
                   announcement: {
                     title: annTitle.trim(),
                     // Chaque ligne est limitée à 200 caractères par le
@@ -1254,7 +1737,7 @@ export function ProjectionPanel({
               Publier l’annonce
             </GhostButton>
             {game.announcement && (
-              <GhostButton onClick={() => save({ ...game, announcement: null, voteReveal: null })}>Retirer l’annonce actuelle</GhostButton>
+              <GhostButton onClick={() => save({ ...game, announcement: null })}>Retirer l’annonce actuelle</GhostButton>
             )}
           </div>
           {game.announcement && (
@@ -1280,15 +1763,16 @@ export function SoundsPanel({ active = true }: { active?: boolean }) {
   const changeVolume = (percent: number) => setVolume(tableSfx.setVolume(percent));
   const [tableSounds, setTableSounds] = useState(() => tableSfx.isEnabled());
   const toggleTableSounds = () => setTableSounds(tableSfx.setEnabled(!tableSounds));
+  // Écoute ponctuelle : contourne l'interrupteur coupé pour ce seul
+  // son, sans le réactiver, sans le persister et sans relancer
+  // l'ambiance — l'interrupteur ne bouge pas.
   const previewTableSound = (event: TableSoundEvent, wolves?: number) => {
-    if (!tableSfx.isEnabled()) setTableSounds(tableSfx.setEnabled(true));
-    tableSfx.unlock();
-    tableSfx.play(event, { wolves });
+    tableSfx.unlock(true);
+    tableSfx.play(event, { wolves, preview: true });
   };
   const previewFootsteps = () => {
-    if (!tableSfx.isEnabled()) setTableSounds(tableSfx.setEnabled(true));
-    tableSfx.unlock();
-    tableSfx.previewFootsteps();
+    tableSfx.unlock(true);
+    tableSfx.previewFootsteps(true);
   };
   if (!active) return null;
   return (
@@ -1360,6 +1844,12 @@ export function SoundsPanel({ active = true }: { active?: boolean }) {
             d’un seul loup et plusieurs loups sortis celui de la meute : le village les yeux fermés
             peut donc entendre s’il n’en reste qu’un. Le premier toucher sur la table démarre le son.
           </p>
+          {!tableSounds && (
+            <p role="status" className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
+              Sons coupés : chaque écoute ci-dessous ne joue que ce son-là, sans réactiver les sons
+              de la table.
+            </p>
+          )}
           <div className="mt-3 flex flex-wrap gap-2">
             <GhostButton onClick={() => previewTableSound("loups-designate", 2)}>Écouter les loups</GhostButton>
             <GhostButton onClick={() => previewTableSound("loups-designate", 1)}>Un loup seul</GhostButton>
@@ -1390,7 +1880,7 @@ export function SoundsPanel({ active = true }: { active?: boolean }) {
 export function JournalPanel({ game, save, active = true }: { game: GameState; save: Save; active?: boolean }) {
   const [note, setNote] = useState("");
   const [noteError, setNoteError] = useState("");
-  const noteInputRef = useRef<HTMLInputElement | null>(null);
+  const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   // Recherche locale à l'écran (rien n'est enregistré dans la partie) :
   // en longue partie, retrouver « potion », un prénom ou « infecté » sans
@@ -1407,9 +1897,72 @@ export function JournalPanel({ game, save, active = true }: { game: GameState; s
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const entries = [...game.journal].reverse();
+  // Désarmement / fin d'édition : le focus revient au bouton d'origine
+  // de la même note (« Supprimer » / « Corriger ») au lieu de tomber
+  // sur le corps de la page.
+  const [restoreNoteFocusId, setRestoreNoteFocusId] = useState<string | null>(null);
+  const disarmNoteDelete = () => {
+    if (confirmDeleteId) {
+      const active = document.activeElement as HTMLElement | null;
+      if (
+        active &&
+        (active.id === `note-confirm-delete-${confirmDeleteId}` || active.id === `note-keep-${confirmDeleteId}`)
+      ) {
+        setRestoreNoteFocusId(`note-delete-${confirmDeleteId}`);
+      }
+    }
+    setConfirmDeleteId(null);
+  };
+  const closeNoteEditing = (id: string) => {
+    setRestoreNoteFocusId(`note-edit-${id}`);
+    setEditingId(null);
+  };
+  useEffect(() => {
+    if (!restoreNoteFocusId || confirmDeleteId || editingId) return;
+    document.getElementById(restoreNoteFocusId)?.focus({ preventScroll: true });
+    setRestoreNoteFocusId(null);
+  }, [restoreNoteFocusId, confirmDeleteId, editingId]);
+  // Confirmation de suppression : désarmement après 8 s ou Échap,
+  // comme les autres confirmations armées.
+  useEffect(() => {
+    if (!confirmDeleteId) return;
+    const t = window.setTimeout(disarmNoteDelete, 8000);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("input, textarea, select")) return;
+      disarmNoteDelete();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      window.clearTimeout(t);
+      document.removeEventListener("keydown", onKey);
+    };
+    // disarmNoteDelete lit confirmDeleteId du rendu courant.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [confirmDeleteId]);
+  // Arrière-plan : la confirmation de suppression se désarme, elle ne
+  // doit pas attendre le retour sous le doigt.
+  useDisarmOnHide(confirmDeleteId !== null, disarmNoteDelete);
+  // Panneau inactif : aucun calcul (ni inversion, ni normalisation des
+  // 1200 entrées) tant qu'on ne l'ouvre pas. Actif : entrées inversées
+  // et textes pré-normalisés mémoïsés sur le journal, requête
+  // normalisée une fois par frappe — pas 1200 fois.
+  const entries = useMemo(
+    () =>
+      active
+        ? [...game.journal].reverse().map((entry) => ({ entry, normalized: normalizeSearchText(entry.text) }))
+        : [],
+    [active, game.journal],
+  );
   const filtering = query.trim().length > 0;
-  const shown = filtering ? entries.filter((entry) => matchesSearch(query, entry.text)) : entries;
+  const shown = useMemo(() => {
+    if (!filtering) return entries.map(({ entry }) => entry);
+    const words = normalizeSearchText(query).split(" ").filter(Boolean);
+    return entries
+      .filter(({ normalized }) => words.every((word) => normalized.includes(word)))
+      .map(({ entry }) => entry);
+  }, [entries, filtering, query]);
   const visible = shown.slice(0, visibleCount);
   if (!active) return null;
 
@@ -1436,16 +1989,21 @@ export function JournalPanel({ game, save, active = true }: { game: GameState; s
         sub="Tout ce que la partie doit retenir : morts, potions, secrets notés à la main. Tes notes se corrigent et se suppriment ; les entrées du jeu, elles, restent."
       />
       <form
-        className="mt-4 flex gap-2"
+        className="mt-4 flex items-start gap-2"
         onSubmit={(e) => {
           e.preventDefault();
           submitNote();
         }}
       >
-        <input
+        {/* Champ multiligne : un texte collé sur plusieurs lignes
+            (compte rendu, liste de soupçons…) garde ses retours à la
+            ligne au lieu d'être aplati en silence par un champ une
+            ligne. Entrée valide, Maj+Entrée passe à la ligne. */}
+        <textarea
           ref={noteInputRef}
           aria-label="Nouvelle note au journal"
           value={note}
+          rows={2}
           onChange={(e) => {
             // Plafond d'enregistrement d'une entrée : 2000 caractères.
             // Au-delà, la coupe est dite, jamais silencieuse.
@@ -1456,10 +2014,16 @@ export function JournalPanel({ game, save, active = true }: { game: GameState; s
             }
             setNote(truncateUtf16(e.target.value, NOTE_MAX));
           }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              submitNote();
+            }
+          }}
           autoCapitalize="sentences"
           enterKeyHint="send"
           placeholder="Ajouter une note…"
-          className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-[var(--text)] placeholder:text-[var(--dim)]"
+          className="min-w-0 flex-1 resize-y rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 leading-relaxed text-[var(--text)] placeholder:text-[var(--dim)]"
         />
         <button type="submit" className="shrink-0 rounded-xl bg-[var(--accent)] px-4 py-2.5 font-semibold text-[var(--on-accent)]">
           Noter
@@ -1477,7 +2041,10 @@ export function JournalPanel({ game, save, active = true }: { game: GameState; s
       )}
       {entries.length > 0 && (
         <div className="mt-3">
-          <label className="flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-1">
+          {/* Le champ retire son outline (focus:outline-none) : le
+              conteneur porte l'anneau de focus visible à sa place,
+              sans changer l'aspect au repos. */}
+          <label className="flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-1 focus-within:border-[var(--accent)] focus-within:ring-2 focus-within:ring-[var(--accent)]">
             <Search size={16} aria-hidden className="shrink-0 text-[var(--dim)]" />
             <span className="sr-only">Rechercher dans le journal</span>
             <input
@@ -1568,7 +2135,7 @@ export function JournalPanel({ game, save, active = true }: { game: GameState; s
                           onKeyDown={(e) => {
                             if (e.key === "Escape") {
                               e.preventDefault();
-                              setEditingId(null);
+                              closeNoteEditing(entry.id);
                             }
                           }}
                           className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-[15px] leading-relaxed text-[var(--text)]"
@@ -1584,7 +2151,7 @@ export function JournalPanel({ game, save, active = true }: { game: GameState; s
                                   x.id === entry.id ? { ...x, text: editDraft.trim() } : x,
                                 ),
                               });
-                              setEditingId(null);
+                              closeNoteEditing(entry.id);
                             }}
                             className="rounded-lg bg-[var(--accent)] px-3.5 py-2 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-35"
                           >
@@ -1592,7 +2159,7 @@ export function JournalPanel({ game, save, active = true }: { game: GameState; s
                           </button>
                           <button
                             type="button"
-                            onClick={() => setEditingId(null)}
+                            onClick={() => closeNoteEditing(entry.id)}
                             className="rounded-lg border border-[var(--border)] px-3.5 py-2 text-sm"
                           >
                             Annuler
@@ -1601,14 +2168,17 @@ export function JournalPanel({ game, save, active = true }: { game: GameState; s
                       </span>
                     ) : (
                       <>
-                        <span className="block leading-relaxed text-[#ddd3b8] [overflow-wrap:anywhere]">{entry.text}</span>
+                        <span className="block whitespace-pre-line leading-relaxed text-[#ddd3b8] [overflow-wrap:anywhere]">{entry.text}</span>
                         {ownNote &&
                           (confirmingDelete ? (
                             <span className="mt-1.5 flex flex-wrap items-center gap-2 text-sm">
                               <span className="text-[#e8a49b]">Supprimer cette note ?</span>
                               <button
                                 type="button"
+                                id={`note-confirm-delete-${entry.id}`}
+                                data-advance-guard=""
                                 onClick={() => {
+                                  if (!claimAdvance()) return;
                                   save({ ...game, journal: game.journal.filter((x) => x.id !== entry.id) });
                                   setConfirmDeleteId(null);
                                 }}
@@ -1618,7 +2188,8 @@ export function JournalPanel({ game, save, active = true }: { game: GameState; s
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setConfirmDeleteId(null)}
+                                id={`note-keep-${entry.id}`}
+                                onClick={disarmNoteDelete}
                                 className="rounded-lg border border-[var(--border)] px-3 py-1.5 text-sm"
                               >
                                 Garder
@@ -1628,6 +2199,7 @@ export function JournalPanel({ game, save, active = true }: { game: GameState; s
                             <span className="mt-1 flex flex-wrap gap-1">
                               <button
                                 type="button"
+                                id={`note-edit-${entry.id}`}
                                 aria-label={`Corriger cette note : ${entry.text}`}
                                 onClick={() => {
                                   setEditingId(entry.id);
@@ -1640,8 +2212,10 @@ export function JournalPanel({ game, save, active = true }: { game: GameState; s
                               </button>
                               <button
                                 type="button"
+                                id={`note-delete-${entry.id}`}
                                 aria-label={`Supprimer cette note : ${entry.text}`}
                                 onClick={() => {
+                                  armAdvanceGuard();
                                   setConfirmDeleteId(entry.id);
                                   setEditingId(null);
                                 }}

@@ -55,6 +55,8 @@
 // ambiances synthétisées et leurs sons ponctuels manuels ont été retirés
 // à la demande de Hugo (2026-12-18).
 
+import { negativeCacheExpired } from "./saveQueue";
+import { AUDIO_CACHE_CAP_BYTES, decodedBufferBytes, planAudioEvictions } from "./audioCache";
 import birdsLoopUrl from "./assets/sounds/birds-loop.mp3";
 import nightLoopUrl from "./assets/sounds/night-loop.mp3";
 import owlUrl from "./assets/sounds/owl.mp3";
@@ -262,6 +264,10 @@ interface SampleOpts {
 interface LoopNodes {
   source: AudioBufferSourceNode;
   gain: GainNode;
+  /** Arrêt différé d'une boucle en fondu de sortie : tant qu'il n'a
+   *  pas sonné, la boucle peut être ranimée telle quelle si la scène
+   *  la redemande, au lieu d'en démarrer une seconde par-dessus. */
+  stopTimer?: number;
 }
 
 /** Pas individuels découpés dans l'enregistrement de gravier
@@ -284,7 +290,42 @@ class TableSfx {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
   private buffers = new Map<SampleName, Promise<AudioBuffer | null>>();
+  /** Échecs de chargement (fetch/décodage) et leur date : un échec
+   *  transitoire ne rend pas le son définitivement muet — passé
+   *  ~30 s, le prochain usage retente ; avant, le résultat négatif
+   *  est réutilisé pour ne pas marteler le réseau (ambiances). */
+  private bufferFailedAt = new Map<SampleName, number>();
+  /** Cache décodé borné (voir audioCache.ts) : poids et dernier
+   *  usage de chaque tampon, lectures ponctuelles en cours. Au-delà
+   *  du plafond, les sons les moins récemment utilisés sont évincés
+   *  et re-décodés au prochain usage ; boucle active ou en fondu et
+   *  son en cours de lecture ne sont jamais évincés. */
+  private bufferBytes = new Map<SampleName, number>();
+  private bufferLastUsedAt = new Map<SampleName, number>();
+  private bufferUseClock = 0;
+  private activePlays = new Map<SampleName, number>();
+  private globalListenersInstalled = false;
   private loops = new Map<"birds" | "night", LoopNodes>();
+  /** Boucles en fondu de sortie, pas encore arrêtées : un redémarrage
+   *  immédiat les ranime au lieu de les doubler. */
+  private fadingLoops = new Map<"birds" | "night", LoopNodes>();
+  /** Dernier événement demandé pendant que le contexte audio était
+   *  gelé (suspendu/interrompu) : un seul, jamais une file — au dégel
+   *  il joue s'il est encore frais, sinon il est abandonné. Sans cela,
+   *  chaque événement programmé à l'horloge figée partait en rafale
+   *  empilée dès la reprise. */
+  private pendingEvent: { event: TableSoundEvent; wolves?: number; at: number; preview?: boolean } | null = null;
+  /** Écoute ponctuelle de l'onglet Sons en cours de programmation :
+   *  contourne l'interrupteur coupé pour ce seul son, sans le
+   *  réactiver ni le persister, et sans relancer les boucles
+   *  d'ambiance (applyScene/scheduleSparse restent gardés par
+   *  `enabled`). Compteur, pas booléen : les échantillons capturent
+   *  l'écoute à l'appel, leur chargement asynchrone la conserve. */
+  private previewDepth = 0;
+
+  private audible(): boolean {
+    return this.enabled || this.previewDepth > 0;
+  }
   private scene: TableScene = "off";
   private hushed = false;
   private ghostsPresent = false;
@@ -310,6 +351,7 @@ class TableSfx {
     this.enabled = on;
     writeEnabled(on);
     if (!on) {
+      this.pendingEvent = null;
       this.stopLoops(0.4);
       this.clearSparse();
       this.footsteps.reset();
@@ -325,8 +367,26 @@ class TableSfx {
   /** Premier geste sur la table : crée/reprend le contexte et démarre
    *  l'ambiance du moment. Sans geste, le navigateur refuse l'audio —
    *  on ne force rien, le prochain toucher réessaiera. */
-  unlock(): void {
-    if (!this.enabled || typeof window === "undefined") return;
+  unlock(preview = false): void {
+    if ((!this.enabled && !preview) || typeof window === "undefined") return;
+    // Contexte fermé par le système (changement de sortie audio,
+    // interruption définitive) : il ne repartira jamais, on en
+    // reconstruit un au prochain geste au lieu de rester muet
+    // jusqu'au rechargement. Boucles et tampons de l'ancien contexte
+    // sont abandonnés ; l'ambiance repart sur la scène courante.
+    if (this.ctx && (this.ctx.state as string) === "closed") {
+      this.ctx = null;
+      this.master = null;
+      this.loops.clear();
+      this.fadingLoops.clear();
+      this.buffers.clear();
+      this.bufferFailedAt.clear();
+      this.bufferBytes.clear();
+      this.bufferLastUsedAt.clear();
+      this.activePlays.clear();
+      this.clearSparse();
+      this.footsteps.reset();
+    }
     if (!this.ctx) {
       const Ctor =
         window.AudioContext ??
@@ -345,11 +405,43 @@ class TableSfx {
       limiter.release.value = 0.24;
       this.master.connect(limiter);
       limiter.connect(this.ctx.destination);
-      document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "visible" && this.enabled) this.resume();
+      // Retour au premier plan, restauration du cache arrière-avant,
+      // reprise de focus, fin d'interruption système (appel, Siri,
+      // changement de sortie) : le contexte peut être resté suspendu
+      // ou interrompu sans que `visibilitychange` soit livré.
+      // On retente la reprise, on relance l'ambiance si une boucle
+      // s'est éteinte entre-temps, et l'événement gardé en attente
+      // joue s'il est encore frais.
+      // Écouteurs globaux du singleton : une seule fois, pas à
+      // chaque reconstruction de contexte (ils lisent l'état courant
+      // via `this`, ils survivent au contexte fermé).
+      if (!this.globalListenersInstalled) {
+        this.globalListenersInstalled = true;
+        const wake = () => {
+          if (!this.enabled) return;
+          void this.resume().then(() => {
+            this.applyScene();
+            this.scheduleSparse();
+            this.flushPendingEvent();
+          });
+        };
+        document.addEventListener("visibilitychange", () => {
+          if (document.visibilityState === "visible") wake();
+        });
+        window.addEventListener("pageshow", (e) => {
+          if (e.persisted) wake();
+        });
+        window.addEventListener("focus", wake);
+      }
+      this.ctx.addEventListener("statechange", () => {
+        if (this.isRunning()) {
+          this.applyScene();
+          this.scheduleSparse();
+          this.flushPendingEvent();
+        }
       });
     }
-    this.resume();
+    void this.resume().then(() => this.flushPendingEvent());
     this.applyScene();
     this.scheduleSparse();
     // Les pas doivent partir dès le premier pied posé, sans attendre
@@ -357,14 +449,40 @@ class TableSfx {
     void this.loadBuffer("footsteps");
   }
 
-  private resume(): void {
-    if (!this.ctx) return;
+  private resume(): Promise<void> {
+    if (!this.ctx) return Promise.resolve();
     const state = this.ctx.state as string;
     if (state === "suspended" || state === "interrupted") {
-      void this.ctx.resume().catch(() => {
+      return this.ctx.resume().catch(() => {
         // Le prochain geste réessaiera.
       });
     }
+    return Promise.resolve();
+  }
+
+  private isRunning(): boolean {
+    return this.ctx !== null && (this.ctx.state as string) === "running";
+  }
+
+  /** Au dégel du contexte : l'événement gardé en attente joue s'il
+   *  date de moins de 2,5 s ; plus vieux, il est abandonné en silence
+   *  plutôt que proclamé hors de son moment. */
+  private flushPendingEvent(): void {
+    const pending = this.pendingEvent;
+    if (!pending || (!this.enabled && !pending.preview)) {
+      this.pendingEvent = null;
+      return;
+    }
+    if (performance.now() - pending.at > 2500) {
+      this.pendingEvent = null;
+      return;
+    }
+    // Reprise refusée (geste encore requis) : garder l'événement,
+    // le prochain toucher qui débloque le contexte le jouera s'il
+    // est toujours frais, au lieu de le perdre en silence.
+    if (!this.isRunning()) return;
+    this.pendingEvent = null;
+    this.play(pending.event, { wolves: pending.wolves, preview: pending.preview });
   }
 
   /** Volume actuel des sons de la table, en pourcentage. */
@@ -401,7 +519,10 @@ class TableSfx {
     if (scene !== this.scene) this.hushed = false;
     this.scene = scene;
     this.ghostsPresent = ghosts;
-    if (scene === "off") this.footsteps.reset();
+    if (scene === "off") {
+      this.footsteps.reset();
+      this.clearSparse();
+    }
     if (!this.enabled) return;
     this.syncMaster();
     if (changed) {
@@ -413,6 +534,7 @@ class TableSfx {
   /** La table se referme : les boucles s'éteignent en fondu, les sons
    *  ponctuels en cours finissent leur phrase. */
   suspend(): void {
+    this.pendingEvent = null;
     this.scene = "off";
     this.hushed = false;
     this.stopLoops(0.8);
@@ -439,7 +561,9 @@ class TableSfx {
    * le premier toucher qui débloque l'audio.
    */
   updateMovement(sources: readonly MovementSoundSource[]): void {
-    if (!this.enabled || this.hushed || this.scene === "off") {
+    if (!this.enabled || this.hushed || this.scene === "off" || !this.isRunning()) {
+      // Contexte gelé compris : le planificateur repart de zéro, les
+      // pas marché pendant le gel ne partent pas en rafale au dégel.
       this.footsteps.reset();
       return;
     }
@@ -450,9 +574,25 @@ class TableSfx {
   /** Écoute de l'onglet Sons : quelques pas de villageois qui
    *  traversent, puis un loup-garou plus lourd — pour régler le
    *  volume sans attendre une partie. */
-  previewFootsteps(): void {
-    if (!this.enabled || !this.ctx) return;
-    this.resume();
+  previewFootsteps(preview = false): void {
+    if ((!this.enabled && !preview) || !this.ctx) return;
+    if (!this.isRunning()) {
+      // Écoute demandée au geste même qui débloque l'audio : on attend
+      // la reprise plutôt que programmer la séquence à l'horloge figée.
+      void this.resume().then(() => {
+        if (this.isRunning()) this.previewFootsteps(preview);
+      });
+      return;
+    }
+    if (preview) this.previewDepth += 1;
+    try {
+      this.previewFootstepsNow();
+    } finally {
+      if (preview) this.previewDepth -= 1;
+    }
+  }
+
+  private previewFootstepsNow(): void {
     this.syncMaster();
     void this.loadBuffer("footsteps");
     for (let i = 0; i < 6; i++) {
@@ -495,7 +635,7 @@ class TableSfx {
    *  sous le gravier ; au retour pressé, le fragment raccourcit
    *  pour ne pas baver sur le pas suivant. */
   private playFootfall(step: Footfall, delay = 0, force = false): void {
-    if (!this.enabled || !this.ctx) return;
+    if (!this.audible() || !this.ctx) return;
     if (!force && (this.hushed || this.scene === "off")) return;
     const slice =
       FOOTSTEP_SLICES[(step.stepIndex * 3 + step.id.length) % FOOTSTEP_SLICES.length] ??
@@ -545,12 +685,32 @@ class TableSfx {
 
   private startLoop(name: "birds" | "night"): void {
     if (!this.ctx || !this.master || this.loops.has(name)) return;
+    // Redémarrage immédiat pendant le fondu de sortie : la même boucle
+    // est ranimée (arrêt différé annulé, gain remonté) au lieu d'une
+    // seconde boucle superposée à la première encore audible.
+    const fading = this.fadingLoops.get(name);
+    if (fading) {
+      this.fadingLoops.delete(name);
+      if (fading.stopTimer !== undefined) window.clearTimeout(fading.stopTimer);
+      fading.stopTimer = undefined;
+      const t = this.ctx.currentTime;
+      fading.gain.gain.cancelScheduledValues(t);
+      fading.gain.gain.setValueAtTime(fading.gain.gain.value, t);
+      fading.gain.gain.linearRampToValueAtTime(name === "birds" ? 0.34 : 0.42, t + 1.2);
+      this.loops.set(name, fading);
+      return;
+    }
     const ctx = this.ctx;
     void this.loadBuffer(name).then((buffer) => {
-      if (!buffer || !this.master || this.loops.has(name)) return;
-      // La scène a pu changer pendant le chargement du fichier.
+      if (!buffer || !this.master || this.loops.has(name) || this.fadingLoops.has(name)) return;
+      // La scène a pu changer pendant le chargement du fichier — ou
+      // « Tout arrêter » a pu couper l'ambiance, ou le contexte a pu
+      // être fermé puis reconstruit (brancher les nœuds de l'ancien
+      // sur le master du nouveau lèverait une erreur) : dans ces
+      // cas la boucle ne naît pas, elle attendra le prochain
+      // changement de lumière sur le contexte courant.
       const want = this.scene === "night" ? "night" : this.scene === "off" ? null : "birds";
-      if (want !== name || !this.enabled) return;
+      if (want !== name || !this.enabled || this.hushed || ctx !== this.ctx) return;
       const source = ctx.createBufferSource();
       source.buffer = buffer;
       source.loop = true;
@@ -570,23 +730,31 @@ class TableSfx {
     const nodes = this.loops.get(name);
     if (!nodes || !this.ctx) return;
     this.loops.delete(name);
+    this.fadingLoops.set(name, nodes);
     const t = this.ctx.currentTime;
     nodes.gain.gain.cancelScheduledValues(t);
     nodes.gain.gain.setValueAtTime(nodes.gain.gain.value, t);
     nodes.gain.gain.linearRampToValueAtTime(0, t + fadeSecs);
-    try {
-      nodes.source.stop(t + fadeSecs + 0.1);
-    } catch {
-      // déjà arrêtée
-    }
-    nodes.source.onended = () => {
+    // Arrêt par minuteur, pas par source.stop() programmé : un stop
+    // programmé ne s'annule pas, et un redémarrage immédiat devait
+    // pouvoir ranimer cette boucle même plutôt qu'en doubler une
+    // seconde par-dessus le fondu.
+    if (nodes.stopTimer !== undefined) window.clearTimeout(nodes.stopTimer);
+    nodes.stopTimer = window.setTimeout(() => {
+      if (this.fadingLoops.get(name) !== nodes) return;
+      this.fadingLoops.delete(name);
+      try {
+        nodes.source.stop();
+      } catch {
+        // déjà arrêtée
+      }
       try {
         nodes.source.disconnect();
         nodes.gain.disconnect();
       } catch {
         // déjà débranché
       }
-    };
+    }, (fadeSecs + 0.15) * 1000);
   }
 
   private stopLoops(fadeSecs: number): void {
@@ -597,7 +765,12 @@ class TableSfx {
    *  la nuit, le souffle d'un fantôme le jour quand les morts dérivent.
    *  Jamais pendant un événement : l'intervalle est long et le volume bas. */
   private scheduleSparse(): void {
-    this.clearSparse();
+    // Déjà programmé : ne pas le repousser. `unlock` est appelé à
+    // chaque toucher sur la table ; sans cette garde, le hibou ne
+    // sonnait jamais tant qu'on touchait l'écran plus souvent que
+    // l'intervalle. Le rappel lit la scène du moment, donc un
+    // changement de lumière n'a pas besoin d'un nouveau minuteur.
+    if (this.sparseTimer !== null) return;
     if (!this.enabled || !this.ctx || this.scene === "off" || this.hushed) return;
     const delay = 45_000 + Math.random() * 45_000;
     this.sparseTimer = window.setTimeout(() => {
@@ -617,15 +790,77 @@ class TableSfx {
     }
   }
 
+  private touchBuffer(name: SampleName): void {
+    this.bufferUseClock += 1;
+    this.bufferLastUsedAt.set(name, this.bufferUseClock);
+  }
+
+  /** Repasse sous le plafond du cache décodé en évincant les sons
+   *  les moins récemment utilisés. Jamais une boucle active ou en
+   *  fondu, jamais un son en cours de lecture : l'ambiance et le
+   *  son qui joue ne peuvent pas être coupés par le ménage. Un son
+   *  évincé se re-décode proprement au prochain usage. */
+  private evictBuffersOverCap(): void {
+    const protectedNames = new Set<string>([
+      ...this.loops.keys(),
+      ...this.fadingLoops.keys(),
+    ]);
+    for (const [name, count] of this.activePlays) {
+      if (count > 0) protectedNames.add(name);
+    }
+    const entries = [...this.bufferBytes.entries()].map(([name, bytes]) => ({
+      name,
+      bytes,
+      lastUsedAt: this.bufferLastUsedAt.get(name) ?? 0,
+    }));
+    for (const name of planAudioEvictions(entries, AUDIO_CACHE_CAP_BYTES, protectedNames)) {
+      const sampleName = name as SampleName;
+      this.buffers.delete(sampleName);
+      this.bufferBytes.delete(sampleName);
+      this.bufferLastUsedAt.delete(sampleName);
+    }
+  }
+
   private loadBuffer(name: SampleName): Promise<AudioBuffer | null> {
     const cached = this.buffers.get(name);
-    if (cached) return cached;
+    if (cached) {
+      const failedAt = this.bufferFailedAt.get(name);
+      // Échec encore frais : on réutilise le négatif (pas de tempête
+      // de refetch). Échec expiré (~30 s) : nouvel essai ci-dessous.
+      if (!negativeCacheExpired(failedAt, Date.now())) {
+        this.touchBuffer(name);
+        return cached;
+      }
+      this.buffers.delete(name);
+      this.bufferFailedAt.delete(name);
+      this.bufferBytes.delete(name);
+      this.bufferLastUsedAt.delete(name);
+    }
     const ctx = this.ctx;
     if (!ctx) return Promise.resolve(null);
+    this.touchBuffer(name);
     const promise = fetch(SAMPLE_URLS[name])
       .then((res) => (res.ok ? res.arrayBuffer() : Promise.reject(new Error(String(res.status)))))
       .then((data) => ctx.decodeAudioData(data))
-      .catch(() => null);
+      .then((buffer) => {
+        // Comptabilisé seulement si ce chargement est toujours
+        // celui du cache (contexte reconstruit entre-temps : les
+        // tampons de l'ancien contexte ne reviennent pas).
+        if (this.buffers.get(name) === promise) {
+          this.bufferBytes.set(name, decodedBufferBytes(buffer));
+          this.touchBuffer(name);
+          this.evictBuffersOverCap();
+        }
+        return buffer;
+      })
+      .catch(() => {
+        // Échec d'un chargement déjà remplacé (contexte reconstruit) :
+        // ne pas marquer le tampon du nouveau contexte comme raté.
+        if (this.buffers.get(name) === promise) {
+          this.bufferFailedAt.set(name, Date.now());
+        }
+        return null;
+      });
     this.buffers.set(name, promise);
     return promise;
   }
@@ -633,13 +868,23 @@ class TableSfx {
   /** Joue un enregistrement de la banque. Le premier appel charge et
    *  décode le fichier ; les suivants partent de la mémoire. */
   private sample(name: SampleName, opts: SampleOpts = {}): void {
-    if (!this.enabled || !this.ctx || !this.master) return;
-    this.resume();
+    if (!this.audible() || !this.ctx || !this.master) return;
+    const preview = this.previewDepth > 0;
+    // Contexte gelé : ne rien programmer à l'horloge figée, sinon
+    // tout part en rafale empilée au dégel. L'événement entier est
+    // gardé (un seul) par play() et rejoué s'il est encore frais.
+    if (!this.isRunning()) return;
     this.syncMaster();
     const ctx = this.ctx;
     const master = this.master;
+    const sceneAtCall = this.scene;
     void this.loadBuffer(name).then((buffer) => {
-      if (!buffer || !this.enabled) return;
+      if (!buffer || (!this.enabled && !preview) || !this.isRunning()) return;
+      // Table refermée (ou contexte reconstruit) pendant le
+      // chargement : ce son, pas encore commencé, ne doit pas
+      // sonner après coup sur l'écran suivant. L'écoute de l'onglet
+      // Sons, demandée scène éteinte, reste possible comme avant.
+      if (ctx !== this.ctx || (sceneAtCall !== "off" && this.scene === "off")) return;
       const t0 = ctx.currentTime + (opts.delay ?? 0);
       const source = ctx.createBufferSource();
       source.buffer = buffer;
@@ -668,6 +913,9 @@ class TableSfx {
       }
       head.connect(gain);
       gain.connect(master);
+      // Lecture en cours : le cache borné ne doit pas évincer ce
+      // son avant sa fin (voir evictBuffersOverCap).
+      this.activePlays.set(name, (this.activePlays.get(name) ?? 0) + 1);
       const offset = Math.min(Math.max(0, opts.offset ?? 0), Math.max(0, buffer.duration - 0.05));
       if (opts.dur) {
         const fade = Math.min(0.7, opts.dur / 3);
@@ -679,6 +927,9 @@ class TableSfx {
         source.start(t0, offset);
       }
       source.onended = () => {
+        const remaining = (this.activePlays.get(name) ?? 1) - 1;
+        if (remaining <= 0) this.activePlays.delete(name);
+        else this.activePlays.set(name, remaining);
         try {
           source.disconnect();
           gain.disconnect();
@@ -704,7 +955,7 @@ class TableSfx {
       vibrato?: number;
     } = {},
   ): void {
-    if (!this.ctx || !this.master || !this.enabled) return;
+    if (!this.ctx || !this.master || !this.audible() || !this.isRunning()) return;
     const ctx = this.ctx;
     const t0 = ctx.currentTime + (opts.delay ?? 0);
     const dur = opts.dur ?? 0.8;
@@ -745,7 +996,7 @@ class TableSfx {
       q?: number;
     } = {},
   ): void {
-    if (!this.ctx || !this.master || !this.enabled) return;
+    if (!this.ctx || !this.master || !this.audible() || !this.isRunning()) return;
     const ctx = this.ctx;
     const t0 = ctx.currentTime + (opts.delay ?? 0);
     const dur = opts.dur ?? 0.3;
@@ -909,8 +1160,17 @@ class TableSfx {
    *  victoires de loups) : un seul loup sonne comme un seul loup,
    *  plusieurs comme la meute. Sans précision, la meute garde son son
    *  d'origine et les rôles de loup solitaires le leur. */
-  play(event: TableSoundEvent, opts: { wolves?: number } = {}): void {
-    if (!this.enabled || !this.ctx) return;
+  play(event: TableSoundEvent, opts: { wolves?: number; preview?: boolean } = {}): void {
+    if ((!this.enabled && !opts.preview) || !this.ctx) return;
+    if (!this.isRunning()) {
+      // Contexte gelé (onglet masqué, interruption iOS…) : garder ce
+      // seul événement — le dernier remplace les précédents — et
+      // tenter la reprise ; au dégel il joue s'il est encore frais,
+      // sinon il est abandonné. Jamais de rafale empilée.
+      this.pendingEvent = { event, wolves: opts.wolves, at: performance.now(), preview: opts.preview };
+      void this.resume().then(() => this.flushPendingEvent());
+      return;
+    }
     // Un même événement ne repart pas en rafale (double toucher, état
     // republié par un autre écran) : les clics restent libres. La
     // variante un loup / plusieurs compte comme un événement distinct,
@@ -927,6 +1187,15 @@ class TableSfx {
     const soloWolf = opts.wolves !== undefined && opts.wolves <= 1;
     const severalWolves = opts.wolves !== undefined && opts.wolves > 1;
 
+    if (opts.preview) this.previewDepth += 1;
+    try {
+      this.playEvent(event, soloWolf, severalWolves);
+    } finally {
+      if (opts.preview) this.previewDepth -= 1;
+    }
+  }
+
+  private playEvent(event: TableSoundEvent, soloWolf: boolean, severalWolves: boolean): void {
     switch (event) {
       case "nightfall":
         // Les pas sont ceux, réels, des villageois qui rentrent

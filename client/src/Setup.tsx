@@ -6,8 +6,10 @@ import type { GameState, RoleDef } from "./game";
 import { ROLES, ROLE_MAP, applyPlayerRenames, isPackWolf, isWolfRole, journal, nightStepPlanOf, nightSteps, uid } from "./game";
 import { GhostButton, normalizePlayerName, PlayerNamesEditor, playerNameKey, PlayerPicker, PrimaryButton, SeatOrderButtons, StepCard, useModalDialog } from "./ui";
 import { CampTag, RoleIcon, RoleMedallion, RolePortrait } from "./icons";
-import { normalizeSearchText } from "./search";
+import { NAME_LIST_MAX_CHARS, normalizeSearchText, parsePlayerNameList } from "./search";
 import { pluralFr, truncateUtf16 } from "./text";
+import { useDisarmOnHide } from "./lifecycle";
+import { armAdvanceGuard, claimAdvance } from "./tapGuard";
 
 /**
  * Retire la marque de liste en tête d'un élément collé : numérotation
@@ -69,6 +71,37 @@ const DISPLAY_MODES: { id: DisplayMode; title: string; desc: string; Icon: Lucid
   },
 ];
 
+/**
+ * Confirmation en deux touchers des actions de préparation qui
+ * écrasent ou perdent quelque chose (composition classique, tout
+ * effacer, retirer un joueur, ajouter les Villageois du Voleur) :
+ * premier toucher arme en nommant la cible, second confirme.
+ * Désarmement : 8 s, Échap, passage en arrière-plan — et l'appelant
+ * désarme au changement de cible ou de composition. Le garde
+ * anti-double-toucher (boutons `guarded` / armAdvanceGuard) empêche
+ * le second toucher d'un double-toucher de confirmer seul.
+ */
+function useArmedConfirm<T extends string>() {
+  const [armed, setArmed] = useState<T | null>(null);
+  useEffect(() => {
+    if (!armed) return;
+    const t = window.setTimeout(() => setArmed(null), 8000);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("input, textarea, select")) return;
+      setArmed(null);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      window.clearTimeout(t);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [armed]);
+  useDisarmOnHide(armed !== null, () => setArmed(null));
+  return [armed, setArmed] as const;
+}
+
 export function SetupPlayers({ game, save }: { game: GameState; save: Save }) {
   const [name, setName] = useState("");
   const [error, setError] = useState("");
@@ -87,6 +120,12 @@ export function SetupPlayers({ game, save }: { game: GameState; save: Save }) {
   // Renommages annulés par Échap : le blur qui suit ne doit pas
   // enregistrer le brouillon qu'on vient d'abandonner.
   const cancelledRenamesRef = useRef(new Set<string>());
+  // Retrait d'un joueur en deux touchers : le ✕, collé aux flèches de
+  // place, perdait le prénom en un toucher distrait.
+  const [armedRemoveId, setArmedRemoveId] = useArmedConfirm<string>();
+  useEffect(() => {
+    if (armedRemoveId && !game.players.some((p) => p.id === armedRemoveId)) setArmedRemoveId(null);
+  }, [armedRemoveId, game.players, setArmedRemoveId]);
 
   const commitRename = (playerId: string) => {
     if (cancelledRenamesRef.current.delete(playerId)) return;
@@ -130,28 +169,33 @@ export function SetupPlayers({ game, save }: { game: GameState; save: Save }) {
   // ou échouait en silence.
   const addNameList = (rawText: string) => {
     addInputRef.current?.focus();
-    const existingKeys = new Set(game.players.map((p) => playerNameKey(p.name)));
-    const accepted: string[] = [];
-    const acceptedKeys = new Set<string>();
-    const refused: string[] = [];
-    for (const token of rawText.split(/[\n\r,;\t]+/)) {
-      const trimmed = normalizePlayerName(stripListMarker(token));
-      if (!trimmed) continue;
-      const key = playerNameKey(trimmed);
-      if (trimmed.length > 40) {
-        refused.push(`« ${truncateUtf16(trimmed, 40)}… » (plus de 40 caractères)`);
-      } else if (existingKeys.has(key)) {
-        refused.push(`« ${trimmed} » (déjà dans la partie)`);
-      } else if (acceptedKeys.has(key)) {
-        refused.push(`« ${trimmed} » (en double dans la liste collée)`);
-      } else if (game.players.length + accepted.length >= 47) {
-        refused.push(`« ${trimmed} » (47 joueurs maximum)`);
-      } else {
-        accepted.push(trimmed);
-        acceptedKeys.add(key);
-      }
+    // Collage massif plafonné avant tout traitement (caractères puis
+    // nombre de noms, voir parsePlayerNameList) : refus comptés sans
+    // être listés un par un, l'onglet ne gèle jamais.
+    const prepared = rawText
+      .slice(0, NAME_LIST_MAX_CHARS)
+      .split(/[\n\r,;\t]+/)
+      .map((token) => stripListMarker(token))
+      .join("\n");
+    const { accepted, refused, refusedOverflow, truncated } = parsePlayerNameList(
+      prepared,
+      game.players.map((p) => p.name),
+      game.players.length,
+      47,
+    );
+    const refusedLabels = refused.map(({ name, reason }) =>
+      reason === "long"
+        ? `« ${truncateUtf16(name, 40)}… » (plus de 40 caractères)`
+        : reason === "duplicate"
+          ? `« ${name} » (déjà dans la partie)`
+          : reason === "lookalike"
+            ? `« ${name} » (ressemble trop à un prénom déjà là : accents ou caractères confondables)`
+            : `« ${name} » (47 joueurs maximum)`,
+    );
+    if (refusedOverflow > 0) {
+      refusedLabels.push(`…et ${refusedOverflow} ${pluralFr(refusedOverflow, "autre refusé", "autres refusés")}`);
     }
-    if (accepted.length === 0 && refused.length === 0) {
+    if (accepted.length === 0 && refusedLabels.length === 0) {
       setPasteFeedback({ text: "Aucun prénom à ajouter dans le texte collé.", warn: true });
       return;
     }
@@ -161,11 +205,14 @@ export function SetupPlayers({ game, save }: { game: GameState; save: Save }) {
       accepted.length === 0
         ? "Aucun prénom ajouté."
         : accepted.length === 1
-          ? `1 prénom ajouté : ${accepted[0]}.`
-          : `${accepted.length} ${pluralFr(accepted.length, "prénom ajouté", "prénoms ajoutés")} : ${accepted.join(", ")}.`;
+          ? `1 prénom ajouté : ${accepted[0]}.`
+          : `${accepted.length} ${pluralFr(accepted.length, "prénom ajouté", "prénoms ajoutés")} : ${accepted.join(", ")}.`;
+    const truncatedText = truncated ? " Le texte collé dépassait la limite traitée : la fin n’a pas été lue." : "";
     setPasteFeedback({
-      text: refused.length > 0 ? `${addedText} Refusés : ${refused.join(", ")}.` : addedText,
-      warn: refused.length > 0,
+      text:
+        (refusedLabels.length > 0 ? `${addedText} Refusés : ${refusedLabels.join(", ")}.` : addedText) +
+        truncatedText,
+      warn: refusedLabels.length > 0 || truncated,
     });
     if (accepted.length > 0) {
       save({
@@ -213,8 +260,14 @@ export function SetupPlayers({ game, save }: { game: GameState; save: Save }) {
       setError("Écris d’abord le prénom du joueur.");
       return;
     }
-    if (game.players.some((p) => playerNameKey(p.name) === playerNameKey(trimmed))) {
+    if (game.players.some((p) => normalizePlayerName(p.name).toLowerCase() === trimmed.toLowerCase())) {
       setError(`${trimmed} est déjà dans la liste.`);
+      return;
+    }
+    if (game.players.some((p) => playerNameKey(p.name) === playerNameKey(trimmed))) {
+      setError(
+        `« ${trimmed} » ressemble trop à un prénom déjà dans la liste (accents ou caractères confondables) : deux boutons identiques à l’œil pendant l’attribution seraient une fuite de secret.`,
+      );
       return;
     }
     setError("");
@@ -286,8 +339,8 @@ export function SetupPlayers({ game, save }: { game: GameState; save: Save }) {
         )}
         <ul className="divide-y divide-[var(--border)]">
           {game.players.map((p, i) => (
-            <li key={p.id} className="flex items-center gap-2 py-2">
-              <span className="w-6 text-center text-sm text-[var(--dim)]">{i + 1}</span>
+            <li key={p.id} className="flex flex-wrap items-center gap-2 py-2">
+              <span className="w-6 shrink-0 text-center text-sm text-[var(--dim)]">{i + 1}</span>
               <input
                 aria-label={`Prénom du joueur ${i + 1}`}
                 value={drafts[p.id] ?? p.name}
@@ -316,32 +369,43 @@ export function SetupPlayers({ game, save }: { game: GameState; save: Save }) {
                     e.currentTarget.blur();
                   }
                 }}
-                className="min-w-0 flex-1 rounded-lg border border-transparent bg-transparent px-2 py-1.5 text-[var(--text)] focus:border-[var(--border)] focus:bg-[var(--surface-2)]"
+                className="min-w-[8rem] flex-1 rounded-lg border border-transparent bg-transparent px-2 py-1.5 text-[var(--text)] focus:border-[var(--border)] focus:bg-[var(--surface-2)]"
               />
-              <SeatOrderButtons game={game} player={p} index={i} save={save} />
-              <button
-                type="button"
-                aria-label={`Retirer ${p.name}`}
-                onClick={() => save({ ...game, players: game.players.filter((x) => x.id !== p.id) })}
-                className="flex min-w-11 shrink-0 items-center justify-center rounded-lg px-2.5 py-1.5 text-[var(--dim)] hover:text-[#e88a80]"
-              >
-                <X size={16} aria-hidden />
-              </button>
+              <span className="ml-auto flex shrink-0 items-center">
+                <SeatOrderButtons game={game} player={p} index={i} save={save} />
+                <button
+                  type="button"
+                  data-advance-guard={armedRemoveId === p.id ? "" : undefined}
+                  aria-label={armedRemoveId === p.id ? `Confirmer le retrait de ${p.name}` : `Retirer ${p.name}`}
+                  onClick={() => {
+                    if (armedRemoveId !== p.id) {
+                      setArmedRemoveId(p.id);
+                      armAdvanceGuard();
+                      return;
+                    }
+                    if (!claimAdvance()) return;
+                    setArmedRemoveId(null);
+                    save({ ...game, players: game.players.filter((x) => x.id !== p.id) });
+                  }}
+                  className={`flex min-w-11 shrink-0 items-center justify-center rounded-lg px-2.5 py-1.5 [overflow-wrap:anywhere] ${armedRemoveId === p.id ? "border border-[#6e2a22] bg-[#3d1712] text-sm font-semibold text-[#f0b3aa]" : "text-[var(--dim)] hover:text-[#e88a80]"}`}
+                >
+                  {armedRemoveId === p.id ? `Retirer ${p.name} ?` : <X size={16} aria-hidden />}
+                </button>
+              </span>
             </li>
           ))}
         </ul>
 
         <div className="space-y-2.5 border-t border-[var(--border)] pt-4">
           <p className="font-sc text-[13px] uppercase text-[var(--dim)]">Comment le village sera-t-il montré ?</p>
-          <div role="radiogroup" aria-label="Mode d’affichage de la partie" className="space-y-2">
+          <div role="group" aria-label="Mode d’affichage de la partie" className="space-y-2">
             {DISPLAY_MODES.map((m) => {
               const selected = game.options.displayMode === m.id;
               return (
                 <button
                   key={m.id}
                   type="button"
-                  role="radio"
-                  aria-checked={selected}
+                  aria-pressed={selected}
                   onClick={() =>
                     save({
                       ...game,
@@ -431,6 +495,12 @@ export function SetupPlayers({ game, save }: { game: GameState; save: Save }) {
 }
 
 export function SetupRoles({ game, save }: { game: GameState; save: Save }) {
+  // 4e carte du Comédien touchée alors que 3 sont déjà choisies : le
+  // toucher ne doit pas rester silencieux.
+  const [comedienFull, setComedienFull] = useState(false);
+  // Composition classique / tout effacer / Villageois du Voleur :
+  // deux touchers, le premier nomme ce qui va se passer.
+  const [armedAction, setArmedAction] = useArmedConfirm<"classique" | "effacer" | "voleur">();
   const total = Object.values(game.composition).reduce((a, b) => a + b, 0);
   const hasVoleurEarly = (game.composition["voleur"] ?? 0) > 0;
   // Avec le Voleur, on ajoute deux cartes Simple Villageois au paquet :
@@ -583,6 +653,8 @@ export function SetupRoles({ game, save }: { game: GameState; save: Save }) {
           : null;
 
   const setCount = (roleId: string, n: number) => {
+    // La composition change sous l'armement : il ne vaut plus.
+    setArmedAction(null);
     const next = { ...game.composition };
     if (n <= 0) delete next[roleId];
     else next[roleId] = n;
@@ -609,8 +681,34 @@ export function SetupRoles({ game, save }: { game: GameState; save: Save }) {
     <div className="space-y-4">
       <StepCard title="La composition du village">
         <div className="flex flex-wrap items-center gap-2">
-          <GhostButton onClick={classic}>Composition classique</GhostButton>
-          <GhostButton onClick={() => save({ ...game, composition: {} })}>Tout effacer</GhostButton>
+          <GhostButton
+            guarded
+            danger={armedAction === "classique"}
+            onClick={() => {
+              if (armedAction !== "classique") {
+                setArmedAction("classique");
+                return;
+              }
+              setArmedAction(null);
+              classic();
+            }}
+          >
+            {armedAction === "classique" ? "Remplacer la composition ?" : "Composition classique"}
+          </GhostButton>
+          <GhostButton
+            guarded
+            danger={armedAction === "effacer"}
+            onClick={() => {
+              if (armedAction !== "effacer") {
+                setArmedAction("effacer");
+                return;
+              }
+              setArmedAction(null);
+              save({ ...game, composition: {} });
+            }}
+          >
+            {armedAction === "effacer" ? "Tout effacer ?" : "Tout effacer"}
+          </GhostButton>
           <span className={`font-sc ml-auto rounded-full border px-3 py-1.5 text-[13px] ${total === target ? "border-[#4d6425] bg-[#1d2b16] text-[#c4dd96]" : "border-[#6d5c2e] bg-[#2b2110] text-[#eec27a]"}`}>
             {total} / {target} {pluralFr(target, "carte", "cartes")} · {wolves} {pluralFr(wolves, "loup", "loups")}
           </span>
@@ -626,15 +724,18 @@ export function SetupRoles({ game, save }: { game: GameState; save: Save }) {
             const max = role.max ?? target;
             return (
               <li key={role.id} className={`rounded-2xl border px-3.5 py-3 transition ${count > 0 ? "border-[#6d5c2e] bg-[#1d1836]" : "border-[var(--border)] bg-[var(--surface-2)]/60"}`}>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3">
                   <RolePortrait roleId={role.id} camp={role.camp} dimmed={count === 0} />
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-[7.5rem] flex-1">
                     <p className="font-display text-[17.5px] leading-tight">{role.name}</p>
                     <CampTag camp={role.camp} />
                   </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="ml-auto flex shrink-0 items-center gap-1.5">
                     <button type="button" aria-label={`Retirer un ${role.name}`} disabled={count <= 0} onClick={() => setCount(role.id, count - 1)} className="btn-ghost flex h-11 w-11 items-center justify-center rounded-lg disabled:opacity-30"><Minus size={16} aria-hidden /></button>
-                    <span aria-live="polite" className={`font-display w-7 text-center text-[19px] ${count > 0 ? "text-[var(--accent-hi)]" : "text-[var(--dim)]"}`}>{count}</span>
+                    <span aria-live="polite" className={`font-display w-7 text-center text-[19px] ${count > 0 ? "text-[var(--accent-hi)]" : "text-[var(--dim)]"}`}>
+                      <span aria-hidden>{count}</span>
+                      <span className="sr-only">{role.name} : {count}</span>
+                    </span>
                     <button type="button" aria-label={`Ajouter un ${role.name}`} disabled={count >= max} onClick={() => setCount(role.id, count + 1)} className="btn-ghost flex h-11 w-11 items-center justify-center rounded-lg disabled:opacity-30"><Plus size={16} aria-hidden /></button>
                   </div>
                 </div>
@@ -655,13 +756,13 @@ export function SetupRoles({ game, save }: { game: GameState; save: Save }) {
                 id === "garde" ? "Garde (ancienne carte)" : def ? def.name : `Carte inconnue : ${id}`;
               return (
                 <li key={id} className="rounded-2xl border border-[#7c3a30] bg-[#1d1836] px-3.5 py-3">
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
                     {def ? (
                       <RolePortrait roleId={def.id} camp={def.camp} />
                     ) : (
                       <span aria-hidden className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] border border-[#7c3a30] text-[#e88a80]">?</span>
                     )}
-                    <div className="min-w-0 flex-1">
+                    <div className="min-w-[7.5rem] flex-1">
                       <p className="font-display text-[17.5px] leading-tight">{label}</p>
                       <p className="text-[13px] leading-snug text-[var(--dim)]">
                         {id === "pyromane"
@@ -671,9 +772,12 @@ export function SetupRoles({ game, save }: { game: GameState; save: Save }) {
                             : "Cette carte ne correspond à aucun personnage connu : retire-la du paquet."}
                       </p>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="ml-auto flex shrink-0 items-center gap-1.5">
                       <button type="button" aria-label={`Retirer un ${label}`} disabled={count <= 0} onClick={() => setCount(id, count - 1)} className="btn-ghost flex h-11 w-11 items-center justify-center rounded-lg disabled:opacity-30"><Minus size={16} aria-hidden /></button>
-                      <span aria-live="polite" className="font-display w-7 text-center text-[19px] text-[var(--accent-hi)]">{count}</span>
+                      <span aria-live="polite" className="font-display w-7 text-center text-[19px] text-[var(--accent-hi)]">
+                        <span aria-hidden>{count}</span>
+                        <span className="sr-only">{label} : {count}</span>
+                      </span>
                     </div>
                   </div>
                 </li>
@@ -720,11 +824,15 @@ export function SetupRoles({ game, save }: { game: GameState; save: Save }) {
                     type="button"
                     aria-pressed={selected}
                     onClick={() => {
+                      if (!selected && game.comedienCards.length >= 3) {
+                        // 4e carte : rien ne change, mais c'est dit.
+                        setComedienFull(true);
+                        return;
+                      }
+                      setComedienFull(false);
                       const nextCards = selected
                         ? game.comedienCards.filter((c) => c !== r.id)
-                        : game.comedienCards.length < 3
-                          ? [...game.comedienCards, r.id]
-                          : game.comedienCards;
+                        : [...game.comedienCards, r.id];
                       // Les cartes choisies sont aussi mémorisées telles
                       // quelles : jouées au fil des nuits, elles sortent
                       // de `comedienCards`, mais « Recommencer la
@@ -743,6 +851,11 @@ export function SetupRoles({ game, save }: { game: GameState; save: Save }) {
                 );
               })}
             </div>
+            {comedienFull && game.comedienCards.length >= 3 && (
+              <p role="status" aria-live="polite" className="mt-3 rounded-xl border border-[#6d5c2e] bg-[#2b2110] px-3.5 py-2.5 text-sm leading-relaxed text-[#eec27a]">
+                3 cartes déjà choisies — retire-en une pour en changer.
+              </p>
+            )}
           </div>
         )}
 
@@ -758,14 +871,24 @@ export function SetupRoles({ game, save }: { game: GameState; save: Save }) {
             </p>
             <div className="mt-3">
               <GhostButton
-                onClick={() =>
+                guarded
+                danger={armedAction === "voleur"}
+                disabled={total + 2 > target}
+                onClick={() => {
+                  if (armedAction !== "voleur") {
+                    setArmedAction("voleur");
+                    return;
+                  }
+                  setArmedAction(null);
                   save({
                     ...game,
                     composition: { ...game.composition, villageois: (game.composition["villageois"] ?? 0) + 2 },
-                  })
-                }
+                  });
+                }}
               >
-                Ajouter les 2 Simple Villageois du Voleur
+                {armedAction === "voleur"
+                  ? `Ajouter 2 Simple Villageois ? (${total} → ${total + 2} cartes)`
+                  : "Ajouter les 2 Simple Villageois du Voleur"}
               </GhostButton>
             </div>
           </div>
@@ -831,7 +954,13 @@ export function SetupRoles({ game, save }: { game: GameState; save: Save }) {
               })
             }
           >
-            {total !== target ? `Il faut exactement ${target} cartes` : configError ? configError : "Distribuer les cartes →"}
+            {total < target
+              ? `Encore ${target - total} ${pluralFr(target - total, "carte", "cartes")} à ajouter`
+              : total > target
+                ? `${total - target} ${pluralFr(total - target, "carte", "cartes")} de trop`
+                : configError
+                  ? configError
+                  : "Distribuer les cartes →"}
           </PrimaryButton>
         </div>
       </div>
@@ -1113,6 +1242,14 @@ function AssignRolePopup({
   // Entrée sans rôle reconnu : petit retour discret, qui ne parle que
   // du catalogue (jamais du paquet ni des cartes prises).
   const [unrecognized, setUnrecognized] = useState(false);
+  // Arrière-plan pendant la saisie (appel, écran éteint, téléphone
+  // passé au joueur suivant) : le nom de rôle tapé et son portrait
+  // s'effacent, ils ne doivent pas accueillir le prochain regard.
+  useDisarmOnHide(true, () => {
+    setTyped("");
+    setRefused(false);
+    setUnrecognized(false);
+  });
   // Anti-double-toucher local : à l'ouverture, le second toucher ne
   // referme pas la fenêtre par le fond ; après le choix d'une
   // suggestion, il ne tombe pas sur « Valider » apparu au même endroit.
@@ -1291,6 +1428,19 @@ function AssignRolePopup({
             </button>
           )}
         </form>
+        {/* Sortie toujours visible : le fond (bandes de ~12 px) et
+            Échap ne suffisent pas sur iPhone, surtout saisie en cours
+            où toucher le fond ne ferme que le clavier. En correction
+            narrateur, « Garder » ci-dessous joue déjà ce rôle. */}
+        {!(current.roleId && canCorrect) && (
+          <button
+            type="button"
+            onClick={close}
+            className="mx-auto mt-3 min-h-[2.75rem] shrink-0 rounded-lg px-4 py-2 text-sm text-[var(--dim)] transition hover:text-[var(--text)]"
+          >
+            Annuler
+          </button>
+        )}
         {current.roleId && canCorrect && (
           <div className="mt-3 flex shrink-0 gap-2">
             <button
@@ -1663,8 +1813,8 @@ export function AssignRoles({ game, save }: { game: GameState; save: Save }) {
               <button
                 key={p.id}
                 type="button"
-                aria-haspopup="dialog"
-                aria-pressed={selectedPlayer === p.id}
+                aria-haspopup={!sealed || narratorConfirmed ? "dialog" : undefined}
+                aria-disabled={sealed && !narratorConfirmed ? true : undefined}
                 onClick={() => {
                   // Double-toucher traversant la fenêtre qui vient de
                   // se fermer : ignoré, il n'ouvre pas le prénom dessous.

@@ -47,7 +47,13 @@
 // s'affiche en grand jusqu'au « Suivant » suivant — sauf si une
 // Servante Dévouée éligible est en vie : avant d'éliminer, la table lui
 // demande si elle prend la place du condamné, et si oui la révélation
-// dit l'échange sans jamais dévoiler la carte du mort. Seuls les
+// dit l'échange sans jamais dévoiler la carte du mort. Le tir du
+// Chasseur, lui, ne se franchit jamais au « Suivant » : quand il meurt,
+// une plaque de désignation (même forme que celle du vote) demande qui
+// meurt avec lui — ou s'il renonce à tirer, le tir étant facultatif —
+// et la partie n'avance qu'une fois la cible touchée (plaque ou
+// maison, un seul toucher, le tir part aussitôt) ou le renoncement
+// touché. Seuls les
 // prénoms s'affichent sur les maisons, jamais les rôles — sauf ceux que
 // le jeu révèle (carte de la Voyante, cartes du centre, rôle de
 // l'éliminé au vote). Les désignations notées sur le téléphone du
@@ -55,24 +61,28 @@
 
 import { useEffect, useId, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
-import { preventPublicContextMenu, useIdleCursor, useModalDialog } from "./ui";
+import { preventPublicContextMenu, useFocusRescue, useIdleCursor, useLiveAnnouncement, useModalDialog, useRovingTabIndex } from "./ui";
 import { Bird, Check, ChevronLeft, ChevronRight, Crown, Heart, Moon, Move, PawPrint, Plus, RotateCcw, Shield, Skull, Sparkles, Star, Volume2, VolumeX, X } from "lucide-react";
 import type { GameState, Player } from "./game";
 import {
 aliveRolePowerHolders,
+BORROWED_STEP_KEYS,
 bearGrowlPlayers, comedienBorrowNote,
 fluteCandidates,
 fluteTurnDone,
 foxTrio,
 foxVerdict,
+canJudgeDemandSecondVote,
+cupidonCanLink,
+cupidonLinkState,
 gitaneCardsOf,
+isMayorSuccessorEligible,
 isPackWolf,
 isWolfRole,
 journal,
 nightSteps,
 nightWithGmlVictim,
 nightWithWolfVictim,
-pendingHunterQueue,
 playerHasRolePower,
 voteInstanceKey,
 restartGameState,
@@ -87,6 +97,7 @@ continueFlow,
 dawnFromNight,
 goToStepState,
 hunterShotState,
+hunterSkipState,
 isRevealAnnouncement,
 mayorSuccessionState,
 startNight,
@@ -94,9 +105,11 @@ voleurExchangeState,
 voteEliminationState,
 } from "./Play";
 import { OrnamentRule, SafeImage } from "./icons";
-import { roleArt } from "./roleArt";
+import { roleArt, roleArtSrcSet, roleArtThumb } from "./roleArt";
 import { spaceTarget } from "./spaceTarget";
 import { armAdvanceGuard, claimAdvance } from "./tapGuard";
+import { subscribePageLifecycle, useDisarmOnHide } from "./lifecycle";
+import { middleEllipsis } from "./text";
 import { Village3D } from "./Village3D";
 import { tableSfx, type MovementSoundSource, type TableSoundEvent } from "./tableSfx";
 import type { WolfKind } from "./characters3d";
@@ -122,8 +135,10 @@ const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v
  *  identiques. Le prénom complet reste dans le libellé accessible de
  *  la maison, la liste du vote et l'écran du narrateur. */
 function houseLabelName(name: string, count: number): string {
-  if (count <= 36 || name.length <= 19) return name;
-  return `${name.slice(0, 9)}…${name.slice(-7)}`;
+  if (count <= 36) return name;
+  // Coupe en graphèmes, jamais en unités UTF-16 : un emoji ou un
+  // accent combinant à la frontière ne devient pas un demi-caractère.
+  return middleEllipsis(name, 9, 7);
 }
 const lerpPt = (a: Pt, b: Pt, t: number): Pt => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
 
@@ -236,7 +251,10 @@ function tableBeatLabel(game: GameState): string {
       if (isAllHomeBeat(game)) return `Nuit ${game.round} · Tous chez eux`;
       if (isPersonneDehorsBeat(game)) return `Nuit ${game.round} · Personne dehors`;
       if (isVanishedStep(game)) {
-        const title = game.nightStepPlan.find((e) => e.key === game.nightStepKey)?.title;
+        const title =
+          game.nightStepKey && BORROWED_STEP_KEYS.has(game.nightStepKey)
+            ? "Le Comédien"
+            : game.nightStepPlan.find((e) => e.key === game.nightStepKey)?.title;
         return title ? `Nuit ${game.round} · ${title}` : `Nuit ${game.round}`;
       }
       const steps = nightSteps(game);
@@ -398,7 +416,9 @@ function markersOf(game: GameState, stepKey: string | null): { playerId: string;
     if (stepKey === "gitane") add(night.spiriteId, "moon");
     if (stepKey === "enfant_sauvage") add(game.enfantModeleId, "star");
     if (stepKey === "cupidon" || stepKey === "amoureux") {
-      game.players.filter((p) => p.loverId).forEach((p) => add(p.id, "heart"));
+      // Cœurs seulement sur les amoureux en vie : un ancien couple
+      // mort ne doit pas être appelé ni marqué.
+      game.players.filter((p) => p.alive && p.loverId).forEach((p) => add(p.id, "heart"));
     }
   }
   if (game.phase === "night" && (stepKey === "flute" || stepKey === "charmes")) {
@@ -956,7 +976,8 @@ function CrowCard({ game, target }: { game: GameState; target: Player }) {
   const index = game.players.findIndex((p) => p.id === target.id);
   const seat = renderSeatOf(game, target, Math.max(0, index));
   const pos = lerpPt(houseOf(seat), CENTER, 0.34);
-  const art = roleArt("corbeau");
+  // Carte de 54 à 92 px : la vignette 192 px suffit largement.
+  const art = roleArtThumb("corbeau");
   return (
     <div
       className="pointer-events-none absolute z-40"
@@ -1066,7 +1087,17 @@ function CentreRoleCard({
       className="group relative block w-[clamp(96px,17vmin,168px)] shrink-0 overflow-hidden rounded-[12px] border-2 border-[#e3c169] bg-[#141126] text-center shadow-[0_20px_44px_rgba(0,0,0,0.8)] transition enabled:hover:scale-[1.04] enabled:active:scale-[0.98] disabled:opacity-45 focus:outline-none focus:ring-4 focus:ring-[var(--accent)]"
       style={{ aspectRatio: "3 / 4.15" }}
     >
-      {art && <SafeImage src={art} alt="" className="absolute inset-0 h-full w-full object-cover" />}
+      {/* Carte de 96 à 168 px selon l'écran : 192/512 en srcSet, le
+          navigateur choisit selon la densité (sizes suit le clamp). */}
+      {art && (
+        <SafeImage
+          src={art}
+          srcSet={roleArtSrcSet(roleId)}
+          sizes="17vmin"
+          alt=""
+          className="absolute inset-0 h-full w-full object-cover"
+        />
+      )}
       <span aria-hidden className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/94 via-black/72 to-transparent px-2 pb-2.5 pt-8">
         <span className="font-display block text-[clamp(0.95rem,2.4vmin,1.35rem)] leading-tight text-[#f5edd6]">
           {role?.name ?? roleId}
@@ -1092,12 +1123,20 @@ function CentreRoleCard({
  * « Suivant » suivant masque avant de reprendre l'enchaînement (nuit
  * suivante, tir du Chasseur, succession, second vote, verdict). Le
  * « Suivant » du vote, lui, franchit toujours le vote sans rien
- * enregistrer, pour les parties menées entièrement en physique. Les
- * autres temps qui exigent un choix (tir du Chasseur, succession du
- * Maire) sont simplement franchis : le journal note qu'ils ont été
- * gérés en physique, sans cible enregistrée.
- * Renvoie null quand il n'y a rien à avancer (préparation, partie finie
- * sans révélation de vote à masquer).
+ * enregistrer, pour les parties menées entièrement en physique. La
+ * succession du Maire est elle aussi simplement franchie : le journal
+ * note qu'elle a été gérée en physique, sans successeur enregistré.
+ * Le tir du Chasseur, en revanche, ne se franchit jamais au
+ * « Suivant » : quand le Chasseur meurt, il désigne un joueur qui
+ * meurt avec lui, ou renonce explicitement à tirer (le tir est
+ * facultatif) — la plaque de désignation tient l'écran et « Suivant »
+ * disparaît jusqu'au tir ou au renoncement (voir plus bas), comme sur
+ * le téléphone et la projection classique. Au rythme des « Suivant »
+ * de la nuit, on ne peut donc plus sauter sa dernière volonté en
+ * silence, ni la forcer.
+ * Renvoie null quand il n'y a rien à avancer (préparation, tir du
+ * Chasseur en attente de désignation, partie finie sans révélation de
+ * vote à masquer).
  */
 /** L'aube depuis la table : si aucune désignation de la nuit n'a été
  *  notée dans l'application, la nuit s'est jouée en physique et l'aube ne
@@ -1146,22 +1185,20 @@ export function advanceTableBeat(game: GameState): GameState | null {
   if (
     isRevealAnnouncement(game) &&
     (game.phase === "night" ||
-      game.phase === "hunter_shot" ||
       game.phase === "mayor_succession" ||
       game.phase === "day_vote")
   ) {
     return { ...game, announcement: null };
   }
-  // Même protection pour l'annonce d'aube restée affichée sur le tir
-  // du Chasseur ou la succession du Maire : sa plaque recouvre les
-  // maisons du haut du village, et le premier « Suivant » doit la
-  // masquer pour dégager les maisons — pas franchir le tir ou la
-  // succession en physique avant même qu'on ait pu toucher une cible.
-  // Le franchissement physique reste possible au « Suivant » suivant.
-  if (
-    game.announcement &&
-    (game.phase === "hunter_shot" || game.phase === "mayor_succession")
-  ) {
+  // Même protection pour l'annonce d'aube restée affichée sur la
+  // succession du Maire : sa plaque recouvre les maisons du haut du
+  // village, et le premier « Suivant » doit la masquer pour dégager
+  // les maisons — pas franchir la succession en physique avant même
+  // qu'on ait pu toucher un successeur. Le franchissement physique
+  // reste possible au « Suivant » suivant. Sur le tir du Chasseur,
+  // l'annonce est simplement masquée par la plaque de désignation,
+  // qui tient l'écran jusqu'au tir.
+  if (game.announcement && game.phase === "mayor_succession") {
     return { ...game, announcement: null };
   }
   switch (game.phase) {
@@ -1216,21 +1253,12 @@ export function advanceTableBeat(game: GameState): GameState | null {
     }
     case "dawn":
       return continueFlow(game, "debate");
-    case "hunter_shot": {
-      // Un tir par « Suivant » : le Chasseur en tête de file a tiré en
-      // physique, le suivant éventuel prend sa place.
-      const remaining = pendingHunterQueue(game).slice(1);
-      return continueFlow(
-        {
-          ...game,
-          pendingHunterIds: remaining,
-          pendingHunterId: remaining[0] ?? null,
-          announcement: null,
-          journal: journal(game, "Tir du Chasseur géré en physique (cible non enregistrée dans l’application)."),
-        },
-        game.chainFrom === "vote" ? "night" : "debate",
-      );
-    }
+    case "hunter_shot":
+      // Le Chasseur mort désigne qui meurt avec lui : pas de
+      // franchissement en physique, pas de « Suivant » — la plaque de
+      // désignation (ou la maison touchée) fait partir le tir, un
+      // Chasseur à la fois, dans l'ordre des morts.
+      return null;
     case "mayor_succession":
       return continueFlow(
         {
@@ -1239,7 +1267,7 @@ export function advanceTableBeat(game: GameState): GameState | null {
           announcement: null,
           journal: journal(game, "Succession du Maire gérée en physique, autour de la table."),
         },
-        game.chainFrom === "vote" ? "night" : "debate",
+        game.chainFrom === "vote" || game.chainFrom === "vote_resume" ? "night" : "debate",
       );
     case "day_debate":
       return {
@@ -1251,21 +1279,39 @@ export function advanceTableBeat(game: GameState): GameState | null {
       };
     case "day_vote": {
       // Vote franchi en physique alors qu'une succession attendait
-      // derrière (Idiot gracié qui était Maire, second vote du Juge
-      // Bègue franchi sans élimination) : la succession a lieu avant
-      // la nuit, elle ne doit pas dormir jusqu'à l'aube suivante.
+      // derrière : la succession a lieu avant la nuit, elle ne doit
+      // pas dormir jusqu'à l'aube suivante. Un second vote du Juge
+      // encore en attente est PRÉSERVÉ : il s'ouvrira après la
+      // succession, au lieu d'être consommé en silence par ce
+      // « Suivant ».
       if (game.pendingMayorDeath) {
         return {
           ...game,
           phase: "mayor_succession",
           chainFrom: "vote",
-          secondVotePending: false,
           boucDesignationPending: false,
           announcement: null,
           voteReveal: null,
           scene: "dawn",
           sceneText: "Le Maire désigne son successeur…",
           journal: journal(game, "Vote du village géré en physique (élimination non enregistrée dans l’application)."),
+        };
+      }
+      // Second vote du Juge en attente : ce « Suivant » franchit le
+      // premier vote (mené en physique) et OUVRE le second, au lieu
+      // de le consommer sans l'ouvrir et de filer vers la nuit.
+      if (game.secondVotePending) {
+        return {
+          ...game,
+          phase: "day_vote",
+          chainFrom: "vote",
+          secondVotePending: false,
+          boucDesignationPending: false,
+          announcement: null,
+          voteReveal: null,
+          scene: "vote",
+          sceneText: "Le Juge Bègue exige un second vote. Le village revote, sans débattre.",
+          journal: journal(game, "Vote du village géré en physique (élimination non enregistrée dans l’application). Le Juge Bègue exige un second vote."),
         };
       }
       return startNight(
@@ -1373,7 +1419,17 @@ export function tableVoteElimination(
     voteReveal: {
       playerId: target.id,
       name: target.name,
-      roleId: idiotGrace ? "idiot" : swapApplied ? null : reveal ? target.roleId : null,
+      // Grâce via l'Idiot emprunté du Comédien : portrait du rôle
+      // réel, la carte empruntée ne se nomme pas en public.
+      roleId: idiotGrace
+        ? target.roleId === "comedien"
+          ? "comedien"
+          : "idiot"
+        : swapApplied
+          ? null
+          : reveal
+            ? target.roleId
+            : null,
       servanteSwap: swapApplied,
       title: "Le village a tranché",
       lines: lines.slice(0, 6),
@@ -1406,6 +1462,9 @@ export function tableVoteElimination(
  * Comédien emprunteur compris quand il sort sous forme de loup. */
 
 interface SoundSnapshot {
+  /** Révision de l'état : un saut de plusieurs révisions après un
+   *  arrière-plan dit que des temps entiers ont été manqués. */
+  revision: number;
   phase: GameState["phase"];
   beat: string;
   stepKey: string | null;
@@ -1454,6 +1513,7 @@ function soundSnapshot(game: GameState): SoundSnapshot {
           : `step:${stepKey ?? game.nightStepKey ?? ""}`
       : game.phase;
   return {
+    revision: game.revision ?? 0,
     phase: game.phase,
     beat,
     stepKey,
@@ -1494,7 +1554,7 @@ function soundSnapshot(game: GameState): SoundSnapshot {
 
 const WAKE_SOUND: Record<string, TableSoundEvent> = {
   voleur: "voleur-wake",
-  voleur_emprunt: "voleur-wake",
+  voleur_emprunt: "comedien-wake",
   comedien: "comedien-wake",
   cupidon: "cupidon-wake",
   voyante: "voyante-wake",
@@ -1508,7 +1568,7 @@ const WAKE_SOUND: Record<string, TableSoundEvent> = {
   pyromane: "pyromane-wake",
   salvateur: "salvateur-wake",
   chien_loup: "chien-loup-wake",
-  chien_loup_emprunt: "chien-loup-wake",
+  chien_loup_emprunt: "comedien-wake",
   loups: "loups-wake",
   loup_blanc: "loup-blanc-wake",
   infect: "infect-wake",
@@ -1534,9 +1594,32 @@ function useTableSounds(game: GameState | null, publicScreen: boolean, chatCount
   const prevRef = useRef<SoundSnapshot | null>(null);
   const timersRef = useRef<number[]>([]);
   const lastDiscussionRef = useRef(0);
+  // Passage en arrière-plan : le sondage s'arrête, la partie peut
+  // avancer de plusieurs temps sur un autre écran. Au retour, le
+  // premier état relu sert de nouvelle référence silencieuse (comme
+  // le premier rendu) : on ne rejoue ni le temps manqué ni une
+  // cascade de sons hors de leur moment, seule l'ambiance suit la
+  // lumière actuelle. Les sons différés programmés avant l'arrière-
+  // plan (cloche du Bouc, corbeau…) sont annulés au départ : leur
+  // minuteur, gelé ou bridé, les aurait fait sonner au retour.
+  const wasHiddenRef = useRef(false);
+  useEffect(
+    () =>
+      subscribePageLifecycle(() => {
+        wasHiddenRef.current = true;
+        timersRef.current.forEach((t) => window.clearTimeout(t));
+        timersRef.current = [];
+      }),
+    [],
+  );
 
   const later = (event: TableSoundEvent, delayMs: number, wolves?: number) => {
-    const t = window.setTimeout(() => tableSfx.play(event, { wolves }), delayMs);
+    const t = window.setTimeout(() => {
+      // Tiré : il sort du tableau de suivi (sinon il grossit toute la
+      // partie et clearTimeout parcourt des minuteurs morts).
+      timersRef.current = timersRef.current.filter((x) => x !== t);
+      tableSfx.play(event, { wolves });
+    }, delayMs);
     timersRef.current.push(t);
   };
 
@@ -1591,6 +1674,13 @@ function useTableSounds(game: GameState | null, publicScreen: boolean, chatCount
     prevRef.current = snap;
     // Premier rendu : référence silencieuse, on ne rejoue rien.
     if (!prev) return;
+    if (wasHiddenRef.current) {
+      wasHiddenRef.current = false;
+      // Plusieurs temps manqués pendant l'arrière-plan : référence
+      // silencieuse. Un seul temps (ou l'action locale qui vient
+      // d'être faite sur cette table) sonne normalement.
+      if (Math.abs(snap.revision - prev.revision) > 1) return;
+    }
 
     const play = (event: TableSoundEvent, wolves?: number) => tableSfx.play(event, { wolves });
     const chagrinNew =
@@ -1623,11 +1713,13 @@ function useTableSounds(game: GameState | null, publicScreen: boolean, chatCount
       return;
     }
 
-    // Le Chasseur a tiré : l'annonce porte le coup de feu.
+    // Le Chasseur a tiré : l'annonce porte le coup de feu. Le
+    // renoncement (« Le Chasseur renonce à tirer ») ne sonne pas
+    // comme un tir : seul le titre exact du tir déclenche le son.
     if (
       snap.announcementKey &&
       snap.announcementKey !== prev.announcementKey &&
-      game.announcement?.title.includes("Chasseur")
+      game.announcement?.title === "Le Chasseur a tiré !"
     ) {
       play("hunter-shot");
       if (chagrinNew) later("lover-death", 1500);
@@ -1844,13 +1936,29 @@ export function TableProjection({
   }, [servanteQuestion, voteKey]);
   // Échap referme la question de la Servante comme le bouton Retour :
   // retour à la liste des joueurs, aucune élimination enregistrée.
+  // Fermeture de la question (Retour, Échap) : le focus revient au
+  // nom du condamné dans la liste du vote, au lieu de tomber sur le
+  // corps de la page quand la plaque se referme.
+  const [servanteRestoreId, setServanteRestoreId] = useState<string | null>(null);
+  const [lastFocusedHouseId, setLastFocusedHouseId] = useState<string | null>(null);
+  const closeServanteQuestion = () => {
+    if (servanteQuestion) setServanteRestoreId(servanteQuestion.targetId);
+    setServanteQuestion(null);
+  };
+  useEffect(() => {
+    if (!servanteRestoreId || servanteQuestion) return;
+    document.getElementById(`table-vote-${servanteRestoreId}`)?.focus({ preventScroll: true });
+    setServanteRestoreId(null);
+  }, [servanteRestoreId, servanteQuestion]);
   useEffect(() => {
     if (!servanteQuestion) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setServanteQuestion(null);
+      if (e.key === "Escape") closeServanteQuestion();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
+    // closeServanteQuestion lit servanteQuestion du rendu courant.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [servanteQuestion]);
   // Interactions de la table, purement locales : le premier personnage
   // touché quand il en faut deux (Cupidon, Joueur de Flûte), le mode
@@ -1877,6 +1985,7 @@ export function TableProjection({
       document.removeEventListener("keydown", onKey);
     };
   }, [confirmRestart]);
+  useDisarmOnHide(confirmRestart, () => setConfirmRestart(false));
   const beatSignature = game
     ? `${game.phase}|${game.round}|${game.nightStepKey ?? ""}|${game.nightfallAllHomePending ? "vide" : "plein"}`
     : "";
@@ -1901,14 +2010,36 @@ export function TableProjection({
   // Village projeté : le pointeur souris s'efface après quelques
   // secondes d'immobilité, jamais pendant un glisser de maison.
   useIdleCursor(rootRef, publicScreen);
+  // Maisons d'action au clavier / D-pad : un seul arrêt Tab pour
+  // toutes les maisons éligibles, flèches pour passer de maison en
+  // maison dans l'ordre des places — la plaque de prénoms a déjà le
+  // sien, on ne tabule plus deux fois chaque joueur. En placement,
+  // les maisons gardent leurs arrêts propres : les flèches y
+  // déplacent la maison sélectionnée, pas le focus.
+  const housesRovingRef = useRovingTabIndex<HTMLDivElement>("[data-table-house]", {
+    scrollIntoView: false,
+  });
   const dragRef = useRef<{
     playerId: string;
     pointerId: number;
     startPointer: Pt;
     startSeat: Pt;
     startLayout: Record<string, Pt>;
+    // Dernier brouillon connu du glisser, tenu en ref : l'état React
+    // peut accuser un rendu de retard au pointerup d'un geste rapide,
+    // et la maison doit rester là où on la lâche, pas là où le dernier
+    // rendu l'avait dessinée.
+    lastLayout: Record<string, Pt>;
     moved: boolean;
   } | null>(null);
+  // Places enregistrées au moment où le brouillon est né : si l'état
+  // revient avec d'autres places que l'origine ET que le brouillon
+  // (conflit de sauvegarde resynchronisé, placement depuis un autre
+  // écran), le brouillon est périmé et l'état enregistré reprend la
+  // main, au lieu de masquer les vraies places indéfiniment.
+  const draftOriginRef = useRef<Record<string, Pt> | null>(null);
+  const draftPlayersKeyRef = useRef<string>("");
+  const draftRevisionRef = useRef<number | null>(null);
 
   const finishPlacing = () => {
     setPlacing(false);
@@ -1929,15 +2060,65 @@ export function TableProjection({
 
   // Une fois la sauvegarde revenue avec les mêmes places, le brouillon
   // local n'a plus lieu d'être : l'état enregistré redevient la source.
+  // Si l'état revient avec des places différentes de l'origine du
+  // brouillon comme du brouillon lui-même — conflit de sauvegarde
+  // resynchronisé sur l'état du serveur, ou placement fait depuis un
+  // autre écran pendant que celui-ci gardait son brouillon — le
+  // brouillon est périmé : on l'abandonne au lieu de laisser des
+  // maisons fantômes masquer les places réelles. Un changement de
+  // partie (autres joueurs) l'abandonne aussi.
   useEffect(() => {
     if (!game || !draftLayout || dragRef.current) return;
-    const settled = game.players.every((p, i) => {
-      const draft = draftLayout[p.id];
-      if (!draft) return true;
-      const seat = seatOf(game, p, i);
-      return Math.abs(seat.x - draft.x) < 0.0005 && Math.abs(seat.y - draft.y) < 0.0005;
-    });
-    if (settled) setDraftLayout(null);
+    const playersKey = game.players.map((p) => p.id).join(",");
+    if (draftPlayersKeyRef.current && draftPlayersKeyRef.current !== playersKey) {
+      draftOriginRef.current = null;
+      setDraftLayout(null);
+      return;
+    }
+    const sameLayout = (layout: Record<string, Pt>) =>
+      game.players.every((p, i) => {
+        const pt = layout[p.id];
+        if (!pt) return true;
+        const seat = seatOf(game, p, i);
+        return Math.abs(seat.x - pt.x) < 0.0005 && Math.abs(seat.y - pt.y) < 0.0005;
+      });
+    if (sameLayout(draftLayout)) {
+      draftOriginRef.current = null;
+      setDraftLayout(null);
+      return;
+    }
+    const origin = draftOriginRef.current;
+    // Révision avancée sans le brouillon : notre sauvegarde a été
+    // refusée (conflit) ou un autre écran a fait avancer la partie
+    // avant elle — dans les deux cas le brouillon ne sera jamais
+    // enregistré tel quel, les places du serveur font foi.
+    const revisionMoved =
+      draftRevisionRef.current !== null && (game.revision ?? 0) !== draftRevisionRef.current;
+    if ((origin && !sameLayout(origin)) || revisionMoved) {
+      draftOriginRef.current = null;
+      draftRevisionRef.current = null;
+      setDraftLayout(null);
+    }
+  }, [game, draftLayout]);
+
+  // Origine du brouillon : les places enregistrées quand il naît.
+  useEffect(() => {
+    if (!game) return;
+    if (!draftLayout) {
+      draftOriginRef.current = null;
+      draftPlayersKeyRef.current = "";
+      draftRevisionRef.current = null;
+      return;
+    }
+    if (!draftOriginRef.current) {
+      const origin: Record<string, Pt> = {};
+      game.players.forEach((p, i) => {
+        origin[p.id] = seatOf(game, p, i);
+      });
+      draftOriginRef.current = origin;
+      draftPlayersKeyRef.current = game.players.map((p) => p.id).join(",");
+      draftRevisionRef.current = game.revision ?? 0;
+    }
   }, [game, draftLayout]);
 
   const lighting = game ? lightingOf(game) : "night";
@@ -1962,8 +2143,13 @@ export function TableProjection({
     : "";
   useEffect(() => {
     if (!game || !isDaytime) return;
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     const stroll = () => {
+      // Mouvement réduit relu à chaque battement : basculé en
+      // pleine journée, la balade s'arrête là où elle est — sans
+      // ce contrôle, les destinations continuaient de changer et
+      // les figurines, privées de transition, sautaient de place
+      // en place toutes les 2,4 secondes.
+      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
       // Onglet caché (projecteur passé sur autre chose, téléphone
       // verrouillé) : les villageois ne se baladent pas pour personne,
       // pas de re-rendu du village toutes les 2,4 secondes.
@@ -2142,6 +2328,30 @@ export function TableProjection({
     };
   }, [use3d, publicScreen]);
 
+  // Annonce live du texte public seulement (aube, verdict, révélation
+  // du vote, étiquette du temps) — jamais un choix secret de nuit,
+  // comme sur la projection. Et reprise de focus clavier/TV quand
+  // l'étape change et que le bouton focalisé disparaît : premier
+  // bouton de plaque, sinon « Suivant » — jamais une maison.
+  const publicAnnouncement = !publicScreen || !game
+    ? null
+    : game.voteReveal
+      ? `${game.voteReveal.name} — ${game.voteReveal.title}`
+      : game.announcement
+        ? [game.announcement.title, ...game.announcement.lines].join(". ")
+        : tableBeatLabel(game);
+  useLiveAnnouncement(publicAnnouncement);
+  useFocusRescue(
+    game
+      ? `${game.phase}|${game.round}|${game.nightStepKey ?? ""}|${game.nightfallAllHomePending ? "vide" : "plein"}|${game.voteReveal ? "reveal" : ""}|${game.announcement?.title ?? ""}|${placing ? "placing" : ""}`
+      : "none",
+    () =>
+      rootRef.current?.querySelector<HTMLElement>("[data-table-plaque] button:not([disabled])") ??
+      rootRef.current?.querySelector<HTMLElement>("[data-table-next]") ??
+      null,
+    spaceTarget === "tv",
+  );
+
   if (!game) {
     fallbackTokensRef.current = { tokenVmin: 6.8, tokens: [] };
     return (
@@ -2176,13 +2386,31 @@ export function TableProjection({
   // largeur par paliers (le prénom complet reste dans le libellé
   // accessible de la maison et dans la liste du vote).
   const labelFontSize = count > 36 ? "clamp(8px, 1.15vmin, 11px)" : count > 26 ? "clamp(9px, 1.4vmin, 13px)" : "clamp(10px, 1.7vmin, 16px)";
-  const labelMaxWidth = count > 36 ? "13vw" : count > 26 ? "16vw" : "22vw";
+  const labelMaxWidthVw = count > 36 ? 13 : count > 26 ? 16 : 22;
+  const labelMaxWidth = `${labelMaxWidthVw}vw`;
+  // Demi-largeur de l'étiquette la plus large possible (+ marge) : son
+  // centre reste à au moins cette distance des bords, pour qu'un
+  // prénom long sur une maison au bord ne soit jamais coupé par
+  // l'écran — à 22 vw, l'ancien clamp à 8,5 % laissait 2,5 vw dehors.
+  const labelHalf = labelMaxWidthVw / 200 + 0.01;
   const tokenVmin = Math.max(3.4, houseVmin * 0.44);
   const voteReveal = game.voteReveal;
+  // Le Chasseur qui vient de mourir désigne qui meurt avec lui : sa
+  // plaque de désignation tient l'écran (même forme que celle du
+  // vote), l'annonce de l'aube ou du tir précédent attend derrière, et
+  // « Suivant » disparaît — la partie n'avance qu'une fois la cible
+  // touchée, sur la plaque ou sur sa maison.
+  const hunterPlayer =
+    !voteReveal && !placing && save && game.phase === "hunter_shot" && game.pendingHunterId
+      ? game.players.find((p) => p.id === game.pendingHunterId && !p.alive)
+      : undefined;
+  const hunterTargets = hunterPlayer
+    ? game.players.filter((p) => p.alive && p.id !== hunterPlayer.id)
+    : null;
   // Pendant la révélation du vote, l'annonce de l'enchaînement (tir du
   // Chasseur, succession, verdict…) attend derrière : seul le rôle de
   // l'éliminé tient l'écran, jusqu'au « Suivant » qui le masque.
-  const announcement = voteReveal ? null : game.announcement;
+  const announcement = voteReveal || hunterTargets ? null : game.announcement;
   const winner = !voteReveal && game.phase === "game_over" ? game.winner : null;
   // Le temps « tous chez eux » entre la tombée de la nuit et le premier
   // rôle, et l'étiquette qui dit où on en est, à côté du « Suivant ».
@@ -2193,7 +2421,10 @@ export function TableProjection({
   // Le seul contrôle de la table, hors placement et hors vote : le
   // bouton discret « Suivant », présent dès que la partie peut avancer
   // d'un temps — y compris en fin de partie, pour masquer le rôle de
-  // l'éliminé du dernier vote avant le verdict.
+  // l'éliminé du dernier vote avant le verdict. Il disparaît pendant
+  // le tir du Chasseur : sa dernière volonté se joue sur la plaque —
+  // cible touchée ou renoncement explicite, le tir étant facultatif —
+  // rien ne doit permettre de la sauter en silence.
   const canAdvance =
     Boolean(save) &&
     !placing &&
@@ -2201,6 +2432,7 @@ export function TableProjection({
       (game.phase !== "setup_players" &&
         game.phase !== "setup_roles" &&
         game.phase !== "assign" &&
+        game.phase !== "hunter_shot" &&
         game.phase !== "game_over"));
   const seerTarget =
     !voteReveal && game.phase === "night" && stepKey === "voyante" && game.night.seerTargetId
@@ -2227,6 +2459,9 @@ export function TableProjection({
   // Quand la Servante a pris la place du mort, c'est son portrait qui
   // tient la plaque — jamais celui de la carte secrète qu'elle endosse.
   const voteRevealArt = voteReveal?.servanteSwap ? roleArt("servante") : roleArt(voteReveal?.roleId);
+  // Portrait de plaque, 96 à 144 px : 192/512 en srcSet selon la
+  // densité de l'écran (la pleine taille reste le repli).
+  const voteRevealArtSrcSet = roleArtSrcSet(voteReveal?.servanteSwap ? "servante" : voteReveal?.roleId);
   const targetPlayer = targetId ? game.players.find((p) => p.id === targetId) : undefined;
   const awakeList = [...awake.keys()];
 
@@ -2238,7 +2473,9 @@ export function TableProjection({
    * Salvateur, choisir le modèle de l'Enfant Sauvage, charmer pour le
    * Joueur de Flûte, tirer pour le Chasseur, voter… Seuls les prénoms
    * sont affichés sur les maisons, jamais les rôles. « Suivant » reste
-   * toujours là pour mener le temps en physique, sans rien enregistrer.
+   * là pour mener le temps en physique, sans rien enregistrer — sauf
+   * au tir du Chasseur, où la dernière volonté (tir ou renoncement)
+   * se joue sur la plaque.
    * La division du Sectaire, elle, ne se fait jamais ici : le groupe
    * détesté est le secret du narrateur, désigné en privé sur son
    * téléphone — la table projetée ne doit rien en montrer, ni maisons
@@ -2283,7 +2520,7 @@ export function TableProjection({
     } else if (game.phase === "mayor_succession") {
       houseAction = {
         verb: (p) => `Désigner ${p.name} comme nouveau Maire`,
-        eligible: (p) => p.alive,
+        eligible: (p) => isMayorSuccessorEligible(p),
         // Désignation immédiate : gardée contre le double-toucher,
         // qui retomberait sur l'écran suivant au même endroit.
         pick: (p) => {
@@ -2304,7 +2541,7 @@ export function TableProjection({
       if (game.boucDesignationPending) {
         houseAction = {
           verb: (p) => `Le Bouc Émissaire désigne ${p.name}`,
-          eligible: (p) => p.alive,
+          eligible: (p) => p.alive && !p.idiotRevealed,
           pick: (p) => setBoucPickId(p.id),
         };
       } else {
@@ -2405,10 +2642,12 @@ export function TableProjection({
           break;
         }
         case "cupidon": {
-          // Un seul couple pour toute la partie, comme sur le téléphone
-          // et la projection : dès que deux joueurs sont liés, les
-          // maisons ne répondent plus.
-          const loversLinked = game.players.filter((p) => p.loverId).length >= 2;
+          // Comme sur le téléphone et la projection : les maisons
+          // répondent dès qu'aucun couple de deux vivants n'existe
+          // (Cupidon emprunté ou renouvelé, ancien couple mort) et
+          // pour la Servante devenue Cupidon ; un couple vivant déjà
+          // lié verrouille le tour (voir game.ts).
+          const loversLinked = !cupidonCanLink(game);
           houseAction = {
             verb: (p) => `Cupidon désigne ${p.name}`,
             eligible: (p) => !loversLinked && p.alive && p.id !== firstPickId,
@@ -2418,13 +2657,7 @@ export function TableProjection({
                 setFirstPickId(p.id);
                 return;
               }
-              save({
-                ...game,
-                players: game.players.map((x) =>
-                  x.id === firstPickId ? { ...x, loverId: p.id } : x.id === p.id ? { ...x, loverId: firstPickId } : x,
-                ),
-                journal: journal(game, `Cupidon a lié ${nameOfPlayer(firstPickId)} et ${p.name}.`),
-              });
+              save(cupidonLinkState(game, firstPickId, p.id));
               setFirstPickId(null);
             },
           };
@@ -2590,6 +2823,27 @@ export function TableProjection({
     });
   };
 
+  // Maison focalisée devenue inéligible après un choix (Cupidon,
+  // Flûte, Renard, Voyante…) : son bouton devient un simple décor et
+  // le focus tomberait sur le corps de la page. On le repose sur la
+  // première maison encore éligible, sinon sur « Suivant » — sans
+  // jamais le voler si l'utilisateur est allé ailleurs entre-temps.
+  const eligibleHouseIds = houseAction
+    ? game.players.filter((p) => houseAction.eligible(p)).map((p) => p.id)
+    : [];
+  const eligibleHouseKey = eligibleHouseIds.join(",");
+  useEffect(() => {
+    if (!lastFocusedHouseId) return;
+    if (eligibleHouseIds.includes(lastFocusedHouseId)) return;
+    if (document.activeElement !== document.body) return;
+    const target =
+      document.querySelector<HTMLElement>("[data-table-house]") ??
+      document.querySelector<HTMLElement>("[data-table-next]");
+    target?.focus({ preventScroll: true });
+    // eligibleHouseKey résume eligibleHouseIds.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [eligibleHouseKey, lastFocusedHouseId]);
+
   /** Position du pointeur en coordonnées de l'écran projeté (0..1). */
   const pointerPt = (e: ReactPointerEvent): Pt => {
     const rect = rootRef.current?.getBoundingClientRect();
@@ -2605,9 +2859,46 @@ export function TableProjection({
       y: ((houseRender.y - 0.2 * CENTER.y) / 0.8 - 0.08) / 0.84,
     });
 
+  /** Maison la plus proche du point touché, parmi les éligibles.
+   *  À très grande partie (47 joueurs), les maisons voisines sont à
+   *  ~25 px l'une de l'autre sur un téléphone : les zones tactiles
+   *  invisibles de 44 px se recouvrent forcément, et l'ordre du DOM
+   *  désignait la mauvaise maison — y compris en touchant le centre
+   *  exact de sa voisine. Le toucher est donc attribué à la maison
+   *  dont le centre est le plus proche du doigt (distances en pixels
+   *  écran, pas en proportions : l'ellipse n'est pas un cercle) :
+   *  zone de 44 px conservée, ambiguïté supprimée. Au clavier / à la
+   *  télécommande (clic sans coordonnées), la maison focalisée reste
+   *  celle qui répond. */
+  const nearestHousePlayer = (
+    clientX: number,
+    clientY: number,
+    eligible: (p: Player) => boolean,
+  ): Player | null => {
+    const rect = rootRef.current?.getBoundingClientRect();
+    if (!rect || rect.width === 0 || rect.height === 0) return null;
+    let best: Player | null = null;
+    let bestDist = Number.POSITIVE_INFINITY;
+    viewGame.players.forEach((candidate, i) => {
+      if (!eligible(candidate)) return;
+      const house = houseOf(renderSeatOf(viewGame, candidate, i));
+      const dx = clientX - (rect.left + house.x * rect.width);
+      const dy = clientY - (rect.top + house.y * rect.height);
+      const dist = dx * dx + dy * dy;
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = candidate;
+      }
+    });
+    return best;
+  };
+
   // Toucher une maison la sélectionne et commence aussitôt le glisser :
   // elle suit le doigt sans sauter, le point de prise est conservé.
   const beginHouseDrag = (p: Player, e: ReactPointerEvent) => {
+    // Zone tactile recouvrant les voisines : c'est la maison la plus
+    // proche du doigt qui se saisit, pas celle du bouton touché.
+    p = nearestHousePlayer(e.clientX, e.clientY, () => true) ?? p;
     if (!placing || !save) return;
     e.preventDefault();
     e.currentTarget.setPointerCapture?.(e.pointerId);
@@ -2618,6 +2909,7 @@ export function TableProjection({
       startPointer: pointerPt(e),
       startSeat: effectiveLayout[p.id] ?? { x: 0.5, y: 0.5 },
       startLayout: { ...effectiveLayout },
+      lastLayout: { ...effectiveLayout },
       moved: false,
     };
   };
@@ -2630,41 +2922,84 @@ export function TableProjection({
     e.currentTarget.setPointerCapture?.(e.pointerId);
     const pt = pointerPt(e);
     const seat = seatForHouseAt(pt);
-    setDraftLayout({ ...effectiveLayout, [selectedHouseId]: seat });
+    const layout = { ...effectiveLayout, [selectedHouseId]: seat };
+    setDraftLayout(layout);
     dragRef.current = {
       playerId: selectedHouseId,
       pointerId: e.pointerId,
       startPointer: pt,
       startSeat: seat,
       startLayout: { ...effectiveLayout },
+      lastLayout: layout,
       moved: true,
     };
   };
 
-  const moveDrag = (e: ReactPointerEvent) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== e.pointerId) return;
+  const dragSeatAt = (drag: NonNullable<typeof dragRef.current>, e: ReactPointerEvent): Pt => {
     const pt = pointerPt(e);
     // La maison (à 20 % du chemin vers la place) suit le doigt au pixel :
     // la place du joueur avance donc un peu plus vite qu'elle.
-    const seat = clampSeat({
+    return clampSeat({
       x: drag.startSeat.x + (pt.x - drag.startPointer.x) / (0.8 * 0.88),
       y: drag.startSeat.y + (pt.y - drag.startPointer.y) / (0.8 * 0.84),
     });
+  };
+
+  // Le brouillon ne se re-rend qu'une fois par image pendant le
+  // glisser : les pointermove arrivent bien plus vite que l'écran.
+  const dragFrameRef = useRef<number | null>(null);
+  // Démontage en plein glisser (placement refermé depuis un autre
+  // écran, retour à l'accueil…) : l'image en attente ne doit pas
+  // rappeler setDraftLayout après coup, ni garder le glisser vivant.
+  useEffect(
+    () => () => {
+      if (dragFrameRef.current !== null) cancelAnimationFrame(dragFrameRef.current);
+      dragFrameRef.current = null;
+      dragRef.current = null;
+    },
+    [],
+  );
+  const cancelDragFrame = () => {
+    if (dragFrameRef.current !== null) {
+      cancelAnimationFrame(dragFrameRef.current);
+      dragFrameRef.current = null;
+    }
+  };
+  const moveDrag = (e: ReactPointerEvent) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const seat = dragSeatAt(drag, e);
     if (seat.x !== drag.startSeat.x || seat.y !== drag.startSeat.y) drag.moved = true;
-    setDraftLayout((prev) => ({ ...(prev ?? effectiveLayout), [drag.playerId]: seat }));
+    drag.lastLayout = { ...drag.lastLayout, [drag.playerId]: seat };
+    if (dragFrameRef.current === null) {
+      dragFrameRef.current = requestAnimationFrame(() => {
+        dragFrameRef.current = null;
+        if (dragRef.current) setDraftLayout(dragRef.current.lastLayout);
+      });
+    }
   };
 
   const endDrag = (e: ReactPointerEvent) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
+    cancelDragFrame();
     dragRef.current = null;
-    if (drag.moved) persistLayout(draftLayout ?? { ...effectiveLayout, [drag.playerId]: drag.startSeat });
+    // Position finale lue au lâcher même, pas au dernier rendu : un
+    // geste rapide finit souvent entre deux pointermove, et la maison
+    // doit rester exactement là où le doigt la lâche.
+    const seat = dragSeatAt(drag, e);
+    const layout = { ...drag.lastLayout, [drag.playerId]: seat };
+    if (seat.x !== drag.startSeat.x || seat.y !== drag.startSeat.y) drag.moved = true;
+    if (drag.moved) {
+      setDraftLayout(layout);
+      persistLayout(layout);
+    }
   };
 
   const cancelDrag = (e: ReactPointerEvent) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
+    cancelDragFrame();
     dragRef.current = null;
     setDraftLayout(drag.startLayout);
   };
@@ -2859,7 +3194,10 @@ export function TableProjection({
 
   return (
     <div
-      ref={rootRef}
+      ref={(el) => {
+        rootRef.current = el;
+        housesRovingRef(el);
+      }}
       onContextMenu={preventPublicContextMenu}
       onClickCapture={(e) => {
         // Petit clic bois sur les boutons de la table ; les maisons et
@@ -2989,7 +3327,7 @@ export function TableProjection({
         const seat = renderSeatOf(viewGame, p, i);
         const house = houseOf(seat);
         const rotation = (Math.atan2(CENTER.y - house.y, CENTER.x - house.x) * 180) / Math.PI - 90;
-        const labelPos = { x: clamp(seat.x, 0.085, 0.915), y: clamp(seat.y, 0.06, 0.94) };
+        const labelPos = { x: clamp(seat.x, labelHalf, 1 - labelHalf), y: clamp(seat.y, 0.06, 0.94) };
         const selected = placing && selectedHouseId === p.id;
         // Maison touchable pour l'action du moment (élection, désignation,
         // vote…) : anneau doré discret, plus fort quand elle est déjà
@@ -3055,9 +3393,11 @@ export function TableProjection({
         );
         // La zone tactile déborde la maison dessinée (pseudo-élément
         // invisible, 44 px minimum) : à 34–47 joueurs, la maison tombe
-        // à ~26 px sur un téléphone paysage ou une petite projection,
-        // intouchable au doigt — le centre de chaque maison reste
-        // hors de la zone de ses voisines, donc sans ambiguïté.
+        // à ~21–26 px sur un téléphone ou une petite projection,
+        // intouchable au doigt. Ces zones se recouvrent alors entre
+        // voisines : le toucher est attribué à la maison la plus
+        // proche du doigt (nearestHousePlayer), jamais à l'ordre du
+        // DOM — toucher le centre d'une maison désigne cette maison.
         return (
           <div key={p.id}>
             {placing && save ? (
@@ -3070,9 +3410,14 @@ export function TableProjection({
                 onPointerUp={endDrag}
                 onPointerCancel={cancelDrag}
                 data-no-click-sound=""
-                onClick={() => {
+                onClick={(e) => {
                   if (publicScreen) tableSfx.play("place-house");
-                  setSelectedHouseId(p.id);
+                  // Même désambiguïsation qu'au pointerdown : le clic
+                  // part du bouton recouvert, la sélection doit rester
+                  // sur la maison la plus proche du doigt.
+                  const target =
+                    e.detail > 0 ? (nearestHousePlayer(e.clientX, e.clientY, () => true) ?? p) : p;
+                  setSelectedHouseId(target.id);
                 }}
                 onKeyDown={(e) => {
                   const step = e.shiftKey ? 0.05 : 0.02;
@@ -3090,10 +3435,19 @@ export function TableProjection({
               <button
                 type="button"
                 aria-label={action.verb(p)}
+                data-table-house={p.id}
                 data-no-click-sound=""
-                onClick={() => {
+                onFocus={() => setLastFocusedHouseId(p.id)}
+                onClick={(e) => {
+                  if (e.detail > 0) setLastFocusedHouseId(null);
                   if (publicScreen) tableSfx.play("ui-select");
-                  action.pick(p);
+                  // Zones de 44 px recouvrantes à très grande partie :
+                  // la maison éligible la plus proche du doigt répond.
+                  const target =
+                    e.detail > 0
+                      ? (nearestHousePlayer(e.clientX, e.clientY, (c) => action.eligible(c)) ?? p)
+                      : p;
+                  action.pick(target);
                 }}
                 className="absolute z-20 min-h-0 cursor-pointer touch-manipulation select-none bg-transparent p-0 outline-none transition-transform duration-150 before:absolute before:left-1/2 before:top-1/2 before:h-[max(100%,44px)] before:w-[max(100%,44px)] before:-translate-x-1/2 before:-translate-y-1/2 before:content-[''] hover:scale-[1.04] focus-visible:ring-4 focus-visible:ring-[#ffe9ad] active:scale-[0.98]"
                 style={houseStyle}
@@ -3329,7 +3683,7 @@ export function TableProjection({
               et des prénoms longs ne doivent ni sortir du cadre
               (TV 960×540, mobile 390 px) ni recouvrir tout le village
               sans moyen de lire la fin de l'annonce. */}
-          <div className={`rise-in pointer-events-auto max-h-[82dvh] max-w-3xl overflow-y-auto overscroll-contain rounded-2xl bg-black/52 px-7 text-center shadow-[0_20px_60px_rgba(0,0,0,0.55)] backdrop-blur-[3px] tv:max-h-[78dvh] ${(announcement?.lines.length ?? 0) > 7 ? "py-3" : "py-5"}`}>
+          <div data-table-plaque="" className={`rise-in pointer-events-auto max-h-[82dvh] max-w-3xl overflow-y-auto overscroll-contain rounded-2xl bg-black/52 px-7 text-center shadow-[0_20px_60px_rgba(0,0,0,0.55)] backdrop-blur-[3px] tv:max-h-[78dvh] ${(announcement?.lines.length ?? 0) > 7 ? "py-3" : "py-5"}`}>
             <OrnamentRule className="mx-auto w-52 max-w-full" />
             <p className={`font-sc mt-3 leading-[1.08] text-[#f5edd6] drop-shadow-[0_2px_14px_rgba(0,0,0,0.9)] ${(announcement?.lines.length ?? 0) > 7 ? "text-[clamp(1.15rem,3vw,2rem)]" : (announcement?.lines.length ?? 0) > 4 ? "text-[clamp(1.3rem,3.6vw,2.5rem)]" : "text-[clamp(1.5rem,4.4vw,3.2rem)]"}`}>
               {announcement ? announcement.title : winnerLabel(winner as NonNullable<typeof winner>)}
@@ -3353,15 +3707,15 @@ export function TableProjection({
           toucher, comme toujours. */}
       {votePlayers && save && (
         <div className="pointer-events-none absolute inset-0 z-[45] flex items-center justify-center px-3 pb-16 pt-14 tv:px-[8%]">
-          <div className="rise-in pointer-events-auto max-h-full w-full max-w-2xl overflow-y-auto rounded-2xl border border-[#c9a24b]/45 bg-black/62 px-5 py-5 text-center shadow-[0_24px_70px_rgba(0,0,0,0.65)] backdrop-blur-[3px] tv:max-w-3xl">
+          <div data-table-plaque="" className="rise-in pointer-events-auto max-h-full w-full max-w-2xl overflow-y-auto rounded-2xl border border-[#c9a24b]/45 bg-black/62 px-5 py-5 text-center shadow-[0_24px_70px_rgba(0,0,0,0.65)] backdrop-blur-[3px] tv:max-w-3xl">
             <p className="font-sc text-[clamp(0.8rem,1.9vw,1.05rem)] uppercase tracking-[0.28em] text-[#e9d9a8]">
               Jour {game.round} · Vote
             </p>
             {servanteQuestionTarget ? (
               <>
-                {roleArt("servante") && (
+                {roleArtThumb("servante") && (
                   <SafeImage
-                    src={roleArt("servante") ?? ""}
+                    src={roleArtThumb("servante") ?? ""}
                     alt="Portrait de la Servante Dévouée"
                    
                     className="mx-auto mt-3 aspect-[3/4] w-16 rounded-[8px] border-2 border-[#e3c169] object-cover shadow-[0_12px_28px_rgba(0,0,0,0.7)] sm:w-20 tv:w-24"
@@ -3402,8 +3756,15 @@ export function TableProjection({
                 <button
                   type="button"
                   autoFocus
+                  data-advance-guard=""
                   aria-label="Annuler la sélection et revenir à la liste des joueurs"
-                  onClick={() => setServanteQuestion(null)}
+                  onClick={() => {
+                    // Entrée maintenue sur le nom du condamné : la
+                    // répétition ne doit pas annuler la question
+                    // aussitôt ouverte (Retour prend le focus).
+                    if (!claimAdvance()) return;
+                    closeServanteQuestion();
+                  }}
                   className="mx-auto mt-4 flex items-center gap-0.5 rounded-full px-3 py-1.5 text-[13px] text-[#ece1c6]/65 transition hover:bg-black/50 hover:text-[#ece1c6] focus:outline-none focus:ring-4 focus:ring-[var(--accent)] tv:text-base"
                 >
                   <ChevronLeft size={15} aria-hidden />
@@ -3412,9 +3773,9 @@ export function TableProjection({
               </>
             ) : game.boucDesignationPending ? (
               <>
-                {roleArt("bouc_emissaire") && (
+                {roleArtThumb("bouc_emissaire") && (
                   <SafeImage
-                    src={roleArt("bouc_emissaire") ?? ""}
+                    src={roleArtThumb("bouc_emissaire") ?? ""}
                     alt="Portrait du Bouc Émissaire"
                    
                     className="mx-auto mt-3 aspect-[3/4] w-16 rounded-[8px] border-2 border-[#e3c169] object-cover shadow-[0_12px_28px_rgba(0,0,0,0.7)] sm:w-20 tv:w-24"
@@ -3424,7 +3785,9 @@ export function TableProjection({
                   Le Bouc Émissaire désigne un joueur
                 </p>
                 <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 tv:gap-3">
-                  {votePlayers.map((p) => (
+                  {votePlayers
+                    .filter((p) => !p.idiotRevealed)
+                    .map((p) => (
                     <button
                       key={p.id}
                       type="button"
@@ -3437,7 +3800,7 @@ export function TableProjection({
                           : "border-[#ece1c6]/35 bg-black/55 text-[#f5edd6] hover:border-[#e3c169] hover:bg-[#3a2c10]/85"
                       }`}
                     >
-                      <span className="truncate">{p.name}</span>
+                      <span className="min-w-0 text-center [overflow-wrap:anywhere]">{p.name}</span>
                     </button>
                   ))}
                 </div>
@@ -3491,22 +3854,32 @@ export function TableProjection({
                 <p className="font-display mt-1.5 text-[clamp(1.6rem,4.6vw,2.9rem)] leading-tight text-[#f5edd6]">
                   Qui est éliminé ?
                 </p>
-                {game.crowTargetId && (
+                {/* Désignations du Corbeau et du Bouc Émissaire : dites
+                    seulement si le joueur désigné est encore en vie —
+                    abattu par le Chasseur ou mort de chagrin avant le
+                    vote, il ne part plus avec +2 voix et ne vote ni
+                    double ni pas du tout (comme sur le téléphone et la
+                    projection classique). */}
+                {game.crowTargetId && alivePlayers.some((p) => p.id === game.crowTargetId) && (
                   <p className="mt-2 text-[clamp(0.95rem,2.3vw,1.25rem)] leading-relaxed text-[#d9cdf5]">
                     +2 voix contre {nameOfPlayer(game.crowTargetId)} (Corbeau).
                   </p>
                 )}
-                {game.noVoteIds.length > 0 && (
+                {game.noVoteIds.some((id) => alivePlayers.some((p) => p.id === id)) && (
                   <p className="mt-2 text-[clamp(0.95rem,2.3vw,1.25rem)] leading-relaxed text-[#eec27a]">
-                    {game.noVoteIds.map((id) => nameOfPlayer(id)).join(", ")} ne vote pas.
+                    {game.noVoteIds
+                      .filter((id) => alivePlayers.some((p) => p.id === id))
+                      .map((id) => nameOfPlayer(id))
+                      .join(", ")}{" "}
+                    ne vote pas.
                   </p>
                 )}
-                {game.doubleVoteId && (
+                {game.doubleVoteId && alivePlayers.some((p) => p.id === game.doubleVoteId) && (
                   <p className="mt-2 text-[clamp(0.95rem,2.3vw,1.25rem)] leading-relaxed text-[#eec27a]">
                     {nameOfPlayer(game.doubleVoteId)} vote double.
                   </p>
                 )}
-                {alivePlayers.some((p) => playerHasRolePower(game, p, "juge_begue")) && !game.judgeUsed && (
+                {alivePlayers.some((p) => playerHasRolePower(game, p, "juge_begue")) && canJudgeDemandSecondVote(game) && (
                   <div className="mt-4">
                     <button
                       type="button"
@@ -3539,17 +3912,132 @@ export function TableProjection({
                     <button
                       key={p.id}
                       type="button"
+                      id={`table-vote-${p.id}`}
                       aria-label={`Éliminer ${p.name}`}
                       onClick={() => pickCondemned(p)}
                       className="font-display flex min-h-11 items-center justify-center gap-1.5 rounded-full border border-[#ece1c6]/35 bg-black/55 px-4 py-2.5 text-[clamp(1rem,2.5vw,1.4rem)] leading-tight text-[#f5edd6] transition hover:border-[#e3c169] hover:bg-[#3a2c10]/85 active:scale-[0.97] focus:outline-none focus:ring-4 focus:ring-[var(--accent)]"
                     >
                       {p.isMayor && <Crown size={16} aria-label="Maire" className="shrink-0 text-[var(--accent-hi)]" />}
-                      <span className="truncate">{p.name}</span>
+                      <span className="min-w-0 text-center [overflow-wrap:anywhere]">{p.name}</span>
                     </button>
                   ))}
                 </div>
               </>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Le Chasseur mort désigne qui meurt avec lui : même plaque
+          que le vote — titre, portrait, prénoms des joueurs en vie.
+          Un toucher, le tir part aussitôt ; toucher la maison de la
+          cible marche aussi. Le tir est facultatif : « Ne pas tirer »
+          renonce explicitement. Pas de « Suivant » : la dernière
+          volonté se joue ici, comme sur le téléphone et la
+          projection. */}
+      {hunterPlayer && hunterTargets && save && (
+        <div className="pointer-events-none absolute inset-0 z-[45] flex items-center justify-center px-3 pb-16 pt-14 tv:px-[8%]">
+          <div data-table-plaque="" className="rise-in pointer-events-auto max-h-full w-full max-w-2xl overflow-y-auto rounded-2xl border border-[#c9a24b]/45 bg-black/62 px-5 py-5 text-center shadow-[0_24px_70px_rgba(0,0,0,0.65)] backdrop-blur-[3px] tv:max-w-3xl">
+            <p className="font-sc text-[clamp(0.8rem,1.9vw,1.05rem)] uppercase tracking-[0.28em] text-[#e9d9a8]">
+              Dernière volonté du Chasseur
+            </p>
+            {roleArtThumb("chasseur") && (
+              <SafeImage
+                src={roleArtThumb("chasseur") ?? ""}
+                alt="Portrait du Chasseur"
+                className="mx-auto mt-3 aspect-[3/4] w-16 rounded-[8px] border-2 border-[#e3c169] object-cover shadow-[0_12px_28px_rgba(0,0,0,0.7)] sm:w-20 tv:w-24"
+              />
+            )}
+            <p className="font-display mt-3 text-[clamp(1.6rem,4.6vw,2.9rem)] leading-tight text-[#f5edd6]">
+              {hunterPlayer.name} désigne qui meurt avec lui
+            </p>
+            <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 tv:gap-3">
+              {hunterTargets.map((p, i) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  autoFocus={spaceTarget === "tv" && i === 0}
+                  aria-label={`Le Chasseur abat ${p.name}`}
+                  onClick={() => {
+                    if (claimAdvance()) save(hunterShotState(game, p.id));
+                  }}
+                  className="font-display flex min-h-11 items-center justify-center gap-1.5 rounded-full border border-[#ece1c6]/35 bg-black/55 px-4 py-2.5 text-[clamp(1rem,2.5vw,1.4rem)] leading-tight text-[#f5edd6] transition hover:border-[#e88a80] hover:bg-[#3a1410]/85 active:scale-[0.97] focus:outline-none focus:ring-4 focus:ring-[var(--accent)]"
+                >
+                  {p.isMayor && <Crown size={16} aria-label="Maire" className="shrink-0 text-[var(--accent-hi)]" />}
+                  <span className="min-w-0 text-center [overflow-wrap:anywhere]">{p.name}</span>
+                </button>
+              ))}
+            </div>
+            {/* Le tir est facultatif : renoncement explicite, gardé
+                contre le double-toucher comme le tir lui-même. */}
+            <button
+              type="button"
+              data-advance-guard=""
+              onClick={() => {
+                if (claimAdvance()) save(hunterSkipState(game));
+              }}
+              className="font-display mx-auto mt-4 flex min-h-11 items-center justify-center rounded-full border border-[#ece1c6]/35 bg-black/55 px-6 py-2.5 text-[clamp(1rem,2.5vw,1.4rem)] leading-tight text-[#f5edd6] transition hover:border-[#e3c169] hover:bg-[#3a2c10]/85 active:scale-[0.97] focus:outline-none focus:ring-4 focus:ring-[var(--accent)]"
+            >
+              Ne pas tirer
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Succession sans successeur possible (ne reste que l'Idiot
+          gracié) : continuer sans Maire au lieu de bloquer. */}
+      {save && game.phase === "mayor_succession" && !placing && !game.players.some(isMayorSuccessorEligible) && (
+        <div className="pointer-events-none absolute inset-0 z-[45] flex items-center justify-center px-3 pb-16 pt-14 tv:px-[8%]">
+          <div data-table-plaque="" className="rise-in pointer-events-auto w-full max-w-2xl rounded-2xl border border-[#c9a24b]/45 bg-black/62 px-5 py-5 text-center shadow-[0_24px_70px_rgba(0,0,0,0.65)] backdrop-blur-[3px] tv:max-w-3xl">
+            <p className="font-sc text-[clamp(0.8rem,1.9vw,1.05rem)] uppercase tracking-[0.28em] text-[#e9d9a8]">
+              Succession du Maire
+            </p>
+            <button
+              type="button"
+              autoFocus
+              data-advance-guard=""
+              onClick={() => {
+                if (!claimAdvance()) return;
+                save(
+                  continueFlow(
+                    { ...game, pendingMayorDeath: false, mayorId: null },
+                    game.chainFrom === "vote" || game.chainFrom === "vote_resume" ? "night" : "debate",
+                  ),
+                );
+              }}
+              className="btn-primary font-display mx-auto mt-4 flex min-h-11 items-center justify-center rounded-full px-6 py-2.5 text-[clamp(1rem,2.5vw,1.4rem)] transition active:scale-[0.97] focus:outline-none focus:ring-4 focus:ring-[var(--accent)]"
+            >
+              Continuer la partie
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Tir sans Chasseur ou sans cible (plus aucun vivant) :
+          terminer proprement au lieu de bloquer sans « Suivant ». */}
+      {save && game.phase === "hunter_shot" && !placing && (!hunterPlayer || (hunterTargets?.length ?? 0) === 0) && (
+        <div className="pointer-events-none absolute inset-0 z-[45] flex items-center justify-center px-3 pb-16 pt-14 tv:px-[8%]">
+          <div data-table-plaque="" className="rise-in pointer-events-auto w-full max-w-2xl rounded-2xl border border-[#c9a24b]/45 bg-black/62 px-5 py-5 text-center shadow-[0_24px_70px_rgba(0,0,0,0.65)] backdrop-blur-[3px] tv:max-w-3xl">
+            <p className="font-sc text-[clamp(0.8rem,1.9vw,1.05rem)] uppercase tracking-[0.28em] text-[#e9d9a8]">
+              Dernière volonté du Chasseur
+            </p>
+            <button
+              type="button"
+              autoFocus
+              data-advance-guard=""
+              onClick={() => {
+                if (!claimAdvance()) return;
+                save(
+                  continueFlow(
+                    { ...game, pendingHunterId: null, pendingHunterIds: [] },
+                    game.chainFrom === "vote" || game.chainFrom === "vote_resume" ? "night" : "debate",
+                  ),
+                );
+              }}
+              className="btn-primary font-display mx-auto mt-4 flex min-h-11 items-center justify-center rounded-full px-6 py-2.5 text-[clamp(1rem,2.5vw,1.4rem)] transition active:scale-[0.97] focus:outline-none focus:ring-4 focus:ring-[var(--accent)]"
+            >
+              Continuer la partie
+            </button>
           </div>
         </div>
       )}
@@ -3574,6 +4062,8 @@ export function TableProjection({
             {voteRevealArt && (voteRevealRole || voteReveal.servanteSwap) && (
               <SafeImage
                 src={voteRevealArt}
+                srcSet={voteRevealArtSrcSet}
+                sizes="(min-width: 640px) 128px, 96px"
                 alt={voteReveal.servanteSwap ? "Portrait de la Servante Dévouée" : `Portrait de ${voteRevealRole?.name}`}
                
                 className="aspect-[3/4] w-24 shrink-0 rounded-[10px] border-2 border-[#e3c169] object-cover shadow-[0_16px_36px_rgba(0,0,0,0.75)] sm:w-32 tv:w-36"
@@ -3648,9 +4138,9 @@ export function TableProjection({
         <>
           {(stepKey === "voleur" || stepKey === "voleur_emprunt") && (
             <div className="pointer-events-none absolute inset-0 z-[47] flex items-center justify-center px-3 pb-20 pt-12">
-              <div className="rise-in pointer-events-auto max-h-full overflow-y-auto rounded-2xl border border-[#c9a24b]/50 bg-black/66 px-6 py-5 text-center shadow-[0_24px_70px_rgba(0,0,0,0.7)] backdrop-blur-[3px]">
+              <div data-table-plaque="" className="rise-in pointer-events-auto max-h-full overflow-y-auto rounded-2xl border border-[#c9a24b]/50 bg-black/66 px-6 py-5 text-center shadow-[0_24px_70px_rgba(0,0,0,0.7)] backdrop-blur-[3px]">
                 <p className="font-sc text-[clamp(0.8rem,1.9vw,1.05rem)] uppercase tracking-[0.28em] text-[#e9d9a8]">
-                  {stepKey === "voleur_emprunt" ? "Le Comédien — Voleur emprunté" : "Le Voleur"}
+                  {stepKey === "voleur_emprunt" ? "Le Comédien" : "Le Voleur"}
                 </p>
                 {game.voleurCards.length < 2 ? (
                   <p className="font-display mt-2 max-w-md text-[clamp(1.1rem,2.8vw,1.6rem)] leading-snug text-[#f5edd6]">
@@ -3704,7 +4194,7 @@ export function TableProjection({
 
           {stepKey === "comedien" && (
             <div className="pointer-events-none absolute inset-0 z-[47] flex items-center justify-center px-3 pb-20 pt-12">
-              <div className="rise-in pointer-events-auto max-h-full overflow-y-auto rounded-2xl border border-[#c9a24b]/50 bg-black/66 px-6 py-5 text-center shadow-[0_24px_70px_rgba(0,0,0,0.7)] backdrop-blur-[3px]">
+              <div data-table-plaque="" className="rise-in pointer-events-auto max-h-full overflow-y-auto rounded-2xl border border-[#c9a24b]/50 bg-black/66 px-6 py-5 text-center shadow-[0_24px_70px_rgba(0,0,0,0.7)] backdrop-blur-[3px]">
                 <p className="font-sc text-[clamp(0.8rem,1.9vw,1.05rem)] uppercase tracking-[0.28em] text-[#e9d9a8]">
                   Le Comédien
                 </p>
@@ -3817,9 +4307,9 @@ export function TableProjection({
 
           {(stepKey === "chien_loup" || stepKey === "chien_loup_emprunt") && (
             <div className="pointer-events-none absolute inset-0 z-[47] flex items-center justify-center px-3 pb-20 pt-12">
-              <div className="rise-in pointer-events-auto max-h-full overflow-y-auto rounded-2xl border border-[#c9a24b]/50 bg-black/66 px-6 py-5 text-center shadow-[0_24px_70px_rgba(0,0,0,0.7)] backdrop-blur-[3px]">
+              <div data-table-plaque="" className="rise-in pointer-events-auto max-h-full overflow-y-auto rounded-2xl border border-[#c9a24b]/50 bg-black/66 px-6 py-5 text-center shadow-[0_24px_70px_rgba(0,0,0,0.7)] backdrop-blur-[3px]">
                 <p className="font-sc text-[clamp(0.8rem,1.9vw,1.05rem)] uppercase tracking-[0.28em] text-[#e9d9a8]">
-                  {stepKey === "chien_loup_emprunt" ? "Le Comédien — Chien-Loup emprunté" : "Le Chien-Loup"}
+                  {stepKey === "chien_loup_emprunt" ? "Le Comédien" : "Le Chien-Loup"}
                 </p>
                 {sealedNote ||
                 game.journal.some((e) => e.round === game.round && e.text.includes("(Chien-Loup) reste fidèle")) ? (
@@ -3903,7 +4393,7 @@ export function TableProjection({
           boutons Vie et Mort, une seule potion de chaque. */}
       {save && !placing && !voteReveal && game.phase === "night" && !emptyBeat && !vanished && stepKey === "sorciere" && (
         <div className="pointer-events-none absolute inset-x-0 bottom-safe-offset-16 z-[47] flex justify-center px-safe-offset-3 tv:bottom-24">
-          <div className="rise-in pointer-events-auto w-full max-w-2xl rounded-2xl border border-[#c9a24b]/50 bg-black/70 px-6 py-5 text-center shadow-[0_24px_70px_rgba(0,0,0,0.7)] backdrop-blur-[3px]">
+          <div data-table-plaque="" className="rise-in pointer-events-auto w-full max-w-2xl rounded-2xl border border-[#c9a24b]/50 bg-black/70 px-6 py-5 text-center shadow-[0_24px_70px_rgba(0,0,0,0.7)] backdrop-blur-[3px]">
             <p className="font-sc text-[clamp(0.8rem,1.9vw,1.05rem)] uppercase tracking-[0.28em] text-[#e9d9a8]">
               {witchPoisonMode ? "Potion de mort" : "La Sorcière"}
             </p>
@@ -4004,7 +4494,7 @@ export function TableProjection({
       {/* L'Infect Père des Loups : infecter ou non, pas obligatoire. */}
       {save && !placing && !voteReveal && game.phase === "night" && !emptyBeat && !vanished && stepKey === "infect" && (
         <div className="pointer-events-none absolute inset-x-0 bottom-safe-offset-16 z-[47] flex justify-center px-safe-offset-3 tv:bottom-24">
-          <div className="rise-in pointer-events-auto w-full max-w-2xl rounded-2xl border border-[#c9a24b]/50 bg-black/70 px-6 py-5 text-center shadow-[0_24px_70px_rgba(0,0,0,0.7)] backdrop-blur-[3px]">
+          <div data-table-plaque="" className="rise-in pointer-events-auto w-full max-w-2xl rounded-2xl border border-[#c9a24b]/50 bg-black/70 px-6 py-5 text-center shadow-[0_24px_70px_rgba(0,0,0,0.7)] backdrop-blur-[3px]">
             <p className="font-sc text-[clamp(0.8rem,1.9vw,1.05rem)] uppercase tracking-[0.28em] text-[#e9d9a8]">
               L’Infect Père des Loups
             </p>
@@ -4072,7 +4562,7 @@ export function TableProjection({
           <div className="absolute left-safe-offset-3 top-safe-offset-3 z-50 flex items-center gap-2 tv:left-12 tv:top-8">
             <button
               type="button"
-              autoFocus={initialPlacing}
+              autoFocus
               onClick={finishPlacing}
               className="btn-primary flex items-center gap-1.5 rounded-full px-3.5 py-2 text-[13px] font-semibold focus:outline-none focus:ring-4 focus:ring-[var(--accent)]"
             >
@@ -4122,6 +4612,8 @@ export function TableProjection({
           {canAdvance && save && (
             <button
               type="button"
+              data-table-next=""
+              data-advance-guard=""
               data-no-click-sound=""
               autoFocus={spaceTarget === "tv"}
               onClick={() => {
@@ -4149,6 +4641,7 @@ export function TableProjection({
             <button
               type="button"
               autoFocus={spaceTarget === "tv"}
+              data-advance-guard=""
               onClick={() => {
                 if (!confirmRestart) {
                   armAdvanceGuard();

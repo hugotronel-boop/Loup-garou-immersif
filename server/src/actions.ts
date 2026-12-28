@@ -6,7 +6,7 @@
 // parsed back into the shared GameState shape.
 
 import { defineAction, z, type ActionsModule } from "@hatch/space-sdk";
-import { and, count, desc, eq, like } from "drizzle-orm";
+import { and, count, desc, eq, like, lt, or, sql } from "drizzle-orm";
 import * as schema from "./schema";
 
 const playerSchema = z.object({
@@ -89,8 +89,23 @@ const gameStateSchema = z.object({
   round: z.number().int().min(1).max(999),
   // Le jeu officiel « Le Pacte » va jusqu'à 47 joueurs : les plafonds de
   // joueurs (et des listes qui les référencent) sont à 47, pas à 40.
-  players: z.array(playerSchema).max(47),
-  composition: z.record(z.string().max(40), z.number().int().min(0).max(47)),
+  // Identifiants joueurs uniques à l'écriture : un doublon rendrait
+  // toutes les références ambiguës. Les anciennes parties relues
+  // passent par la réparation (premier gardé), jamais par ce refus.
+  players: z
+    .array(playerSchema)
+    .max(47)
+    .refine((players) => new Set(players.map((p) => p.id)).size === players.length, {
+      message: "identifiants de joueurs en double",
+    }),
+  // Catalogue 32 rôles + alias « garde » : 40 entrées laissent les
+  // anciennes parties légitimes intactes et refusent un état géant
+  // (100 000 clés) qui serait stocké puis rendu ligne par ligne.
+  composition: z
+    .record(z.string().max(40), z.number().int().min(0).max(47))
+    .refine((composition) => Object.keys(composition).length <= 40, {
+      message: "composition trop grande (40 rôles au plus)",
+    }),
   options: z.object({
     revealRoleOnDeath: z.boolean(),
     mayorEnabled: z.boolean(),
@@ -195,7 +210,11 @@ const gameStateSchema = z.object({
   // seul est normalisé en file à un élément côté client).
   pendingHunterIds: z.array(z.string().max(64)).max(47).default([]),
   pendingMayorDeath: z.boolean(),
-  chainFrom: z.enum(["dawn", "vote"]).nullable(),
+  // "vote_resume" : un vote interrompu par une correction manuelle
+  // (tir du Chasseur ou succession ouverts en plein comptage, condamné
+  // réanimé pendant le tir/la succession) — l'enchaînement doit revenir
+  // au vote interrompu au lieu d'enchaîner vers la nuit.
+  chainFrom: z.enum(["dawn", "vote", "vote_resume"]).nullable(),
   winner: z
     .enum(["village", "loups", "amoureux", "ange", "joueur_de_flute", "loup_blanc", "sectaire", "aucun"])
     .nullable(),
@@ -298,6 +317,13 @@ const gameStateSchema = z.object({
   // comme noVoteIds. Défaut pour les parties enregistrées avant ce
   // champ.
   doubleVoteId: z.string().max(64).nullable().default(null),
+  // Le rôle de première nuit endossé par la Servante Dévouée au vote
+  // (Cupidon, Juge Bègue, Enfant Sauvage, Chien-Loup, Voleur) : sa
+  // capacité est totalement renouvelée et jouée comme s'il s'agissait
+  // de la première nuit (livret « Le Pacte »), donc elle est appelée
+  // à ce tour la nuit suivante, puis le champ s'efface à l'aube.
+  // Défaut pour les parties enregistrées avant ce champ.
+  renewedFirstNightRoleId: z.string().max(40).nullable().default(null),
 });
 
 export type GameState = z.infer<typeof gameStateSchema>;
@@ -472,7 +498,29 @@ function defaultStoredState(): GameState {
     gitaneCards: [1, 2, 3, 4],
     gitanePlayedRound: null,
     doubleVoteId: null,
+    renewedFirstNightRoleId: null,
   };
+}
+
+/** Sérialisation canonique (clés triées récursivement) pour comparer
+ *  deux états sans dépendre de l'ordre des clés produit par le
+ *  schéma ou par le client. */
+function canonicalStateJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(canonicalStateJson).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalStateJson(v)}`).join(",")}}`;
+}
+
+/** Ces deux états sont-ils le même, révision mise à part ? Sert à
+ *  reconnaître le renvoi d'une sauvegarde déjà acceptée dont la
+ *  réponse s'est perdue (voir saveGame). */
+function sameStateIgnoringRevision(a: GameState, b: GameState): boolean {
+  return (
+    canonicalStateJson({ ...a, revision: 0 }) === canonicalStateJson({ ...b, revision: 0 })
+  );
 }
 
 function parseStoredGameState(rawJson: string): GameState | null {
@@ -496,9 +544,19 @@ function parseStoredGameState(rawJson: string): GameState | null {
   const r = raw as Record<string, unknown>;
   const d = defaultStoredState();
 
+  const seenPlayerIds = new Set<string>();
   const players = (Array.isArray(r.players) ? r.players : [])
     .filter((p) => p !== null && typeof p === "object" && !Array.isArray(p))
     .slice(0, 47)
+    .filter((p) => {
+      // Doublon d'identifiant relu : le premier gagne (les références
+      // pointent sur lui), comme dans l'assainissement client.
+      const id = trunc(asRecord(p).id, 64);
+      if (id === null) return true;
+      if (seenPlayerIds.has(id)) return false;
+      seenPlayerIds.add(id);
+      return true;
+    })
     .map((p, i) => {
       const rec = p as Record<string, unknown>;
       return {
@@ -515,6 +573,9 @@ function parseStoredGameState(rawJson: string): GameState | null {
 
   const composition: Record<string, number> = {};
   for (const [key, value] of Object.entries(asRecord(r.composition))) {
+    // Même plafond qu'à l'écriture, sinon un ancien état géant
+    // échouerait au parse final et deviendrait illisible.
+    if (Object.keys(composition).length >= 40) break;
     composition[truncateUtf16(key, 40)] = intClamp(value, 0, 47, 0);
   }
 
@@ -608,7 +669,7 @@ function parseStoredGameState(rawJson: string): GameState | null {
     pendingHunterId: trunc(r.pendingHunterId, 64),
     pendingHunterIds: stringList(r.pendingHunterIds, 47, 64),
     pendingMayorDeath: boolOr(r.pendingMayorDeath, false),
-    chainFrom: r.chainFrom === "dawn" || r.chainFrom === "vote" ? r.chainFrom : null,
+    chainFrom: r.chainFrom === "dawn" || r.chainFrom === "vote" || r.chainFrom === "vote_resume" ? r.chainFrom : null,
     winner: (WINNERS as readonly string[]).includes(r.winner as string)
       ? (r.winner as GameState["winner"])
       : null,
@@ -666,6 +727,7 @@ function parseStoredGameState(rawJson: string): GameState | null {
         ? null
         : intClamp(r.gitanePlayedRound, 1, 999, 1),
     doubleVoteId: trunc(r.doubleVoteId, 64),
+    renewedFirstNightRoleId: trunc(r.renewedFirstNightRoleId, 40),
   };
   const parsed = gameStateSchema.safeParse(repaired);
   return parsed.success ? parsed.data : null;
@@ -690,6 +752,13 @@ export const Actions = {
     request: z.object({
       limit: z.number().int().min(1).max(100).optional(),
       offset: z.number().int().min(0).optional(),
+      // Curseur de pagination : la dernière partie déjà affichée.
+      // La page suivante est strictement après elle dans le tri
+      // (updatedAt, id) — une partie touchée entre deux pages remonte
+      // en tête sans décaler la fenêtre, donc sans doublon ni trou,
+      // là où un simple offset répétait ou sautait des parties.
+      beforeUpdatedAt: z.string().datetime().optional(),
+      beforeId: z.number().int().positive().optional(),
     }),
     response: z.object({ games: z.array(gameSummarySchema), total: z.number() }),
     async handler(ctx, args) {
@@ -702,27 +771,47 @@ export const Actions = {
       const limit = args.limit ?? 50;
       const offset = args.offset ?? 0;
       const [totalRow] = await db.select({ value: count() }).from(schema.games);
+      // Tri total et stable : updatedAt seul laisse les ex æquo (deux
+      // parties touchées dans la même milliseconde) dans un ordre
+      // arbitraire d'une requête à l'autre ; l'id départage toujours
+      // de la même façon, et le curseur s'appuie sur ce couple.
+      const cursor =
+        args.beforeUpdatedAt !== undefined && args.beforeId !== undefined
+          ? or(
+              lt(schema.games.updatedAt, new Date(args.beforeUpdatedAt)),
+              and(
+                eq(schema.games.updatedAt, new Date(args.beforeUpdatedAt)),
+                lt(schema.games.id, args.beforeId),
+              ),
+            )
+          : undefined;
+      // Colonnes ciblées seulement : l'état complet des 50 parties
+      // n'est ni chargé ni parsé pour un simple nombre de joueurs.
+      // Extraction SQL (JSON1) : entrées objets de $.players,
+      // plafonnées à 47 comme la relecture tolérante ; JSON invalide
+      // ou players non-tableau comptent 0, sans jamais lever.
       const rows = await db
-        .select()
+        .select({
+          id: schema.games.id,
+          title: schema.games.title,
+          status: schema.games.status,
+          updatedAt: schema.games.updatedAt,
+          playerCount: sql<number>`case when json_valid(${schema.games.state}) then case when json_type(${schema.games.state}, '$.players') = 'array' then min(47, (select count(*) from json_each(${schema.games.state}, '$.players') where json_type(${schema.games.state}, '$.players[' || key || ']') = 'object')) else 0 end else 0 end`,
+        })
         .from(schema.games)
-        .orderBy(desc(schema.games.updatedAt))
+        .where(cursor)
+        .orderBy(desc(schema.games.updatedAt), desc(schema.games.id))
         .limit(limit)
-        .offset(offset);
+        .offset(cursor ? 0 : offset);
       return {
         total: totalRow?.value ?? rows.length,
-        games: rows.map((row) => {
-          // Lecture tolérante : une ancienne partie partiellement
-          // incohérente affiche quand même son vrai nombre de joueurs.
-          const parsed = parseStoredGameState(row.state);
-          const playerCount = parsed ? parsed.players.length : 0;
-          return {
-            id: row.id,
-            title: row.title,
-            status: row.status,
-            playerCount,
-            updatedAt: row.updatedAt.toISOString(),
-          };
-        }),
+        games: rows.map((row) => ({
+          id: row.id,
+          title: row.title,
+          status: row.status,
+          playerCount: row.playerCount,
+          updatedAt: row.updatedAt.toISOString(),
+        })),
       };
     },
   }),
@@ -738,6 +827,28 @@ export const Actions = {
       // Lecture tolérante (voir parseStoredGameState) : une ancienne
       // partie se rouvre réparée en mémoire, l'original n'est pas touché.
       return { game: parseStoredGameState(row.state) };
+    },
+  }),
+
+  getGameRevision: defineAction({
+    description:
+      "Renvoie seulement la révision d'une partie (et si elle existe encore), pour que le sondage périodique ne recharge l'état complet que lorsqu'elle a changé ; révision illisible = null, le client recharge alors l'état complet.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({ exists: z.boolean(), revision: z.number().nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      // Select ciblé, extraction SQL de $.revision : l'état complet
+      // n'est ni chargé ni parsé pour un simple numéro de révision.
+      const [row] = await db
+        .select({
+          revision: sql<number | null>`case when json_valid(${schema.games.state}) then json_extract(${schema.games.state}, '$.revision') else null end`,
+        })
+        .from(schema.games)
+        .where(eq(schema.games.id, args.id));
+      if (!row) return { exists: false, revision: null };
+      const revision =
+        typeof row.revision === "number" && Number.isFinite(row.revision) ? row.revision : null;
+      return { exists: true, revision };
     },
   }),
 
@@ -897,6 +1008,23 @@ export const Actions = {
       const storedRevision = stored.revision;
       const baseRevision = args.baseRevision ?? args.state.revision;
       if (baseRevision !== storedRevision) {
+        // Réponse perdue : cette sauvegarde avait déjà été acceptée
+        // (elle a créé la révision stockée), mais l'écran ne l'a
+        // jamais su et la renvoie telle quelle. La reconnaître comme
+        // un succès — sans réécrire, donc sans dupliquer le journal
+        // ni réappliquer l'action (double mort, double potion,
+        // double vote) — plutôt qu'annoncer un faux conflit qui
+        // resynchroniserait l'écran et jetterait ses actions
+        // suivantes encore en attente. La comparaison porte sur
+        // l'état entier, options forcées comprises : tout écart,
+        // même minime, retombe dans le conflit normal ci-dessous.
+        const candidate: GameState = {
+          ...args.state,
+          options: { ...args.state.options, revealRoleOnDeath: true, mayorEnabled: true },
+        };
+        if (baseRevision === storedRevision - 1 && sameStateIgnoringRevision(candidate, stored)) {
+          return { ok: true as const, revision: storedRevision };
+        }
         // Un autre écran a fait avancer la partie depuis l'état dont
         // celui-ci est parti : refuser plutôt qu'écraser, et renvoyer
         // l'état le plus récent pour que l'écran se resynchronise.
@@ -930,10 +1058,22 @@ export const Actions = {
         .returning({ id: schema.games.id });
       if (updated.length === 0) {
         const [latest] = await db.select().from(schema.games).where(eq(schema.games.id, args.id));
+        const latestState = latest ? parseStoredGameState(latest.state) : null;
+        // Même sauvegarde envoyée en double en parallèle (deux
+        // onglets qui reprennent le même état en attente) : l'autre
+        // envoi vient de l'enregistrer, celui-ci est un succès, pas
+        // un conflit.
+        if (
+          latestState &&
+          latestState.revision === storedRevision + 1 &&
+          sameStateIgnoringRevision(next, latestState)
+        ) {
+          return { ok: true as const, revision: latestState.revision };
+        }
         return {
           ok: false as const,
           conflict: true as const,
-          game: latest ? parseStoredGameState(latest.state) : null,
+          game: latestState,
         };
       }
       ctx.invalidateQueries();
@@ -955,8 +1095,8 @@ export const Actions = {
 
   resetToAllRolesTestGame: defineAction({
     description:
-      "Supprime toutes les parties enregistrées et crée une nouvelle partie test avec tous les rôles en jeu (mode table), prête pour l'élection du Maire.",
-    request: z.object({}),
+      "Supprime toutes les parties enregistrées et crée une nouvelle partie test avec tous les rôles en jeu (mode table), prête pour l'élection du Maire. Exige le champ de confirmation littéral, pour qu'un appel accidentel sans lui soit refusé avant toute suppression.",
+    request: z.object({ confirm: z.literal("SUPPRIMER TOUTES LES PARTIES") }),
     response: z.object({ id: z.number(), deletedCount: z.number(), playerCount: z.number() }),
     async handler(ctx) {
       // Tous les rôles en jeu, dans l'ordre du catalogue client
@@ -1098,6 +1238,7 @@ export const Actions = {
         gitaneCards: [1, 2, 3, 4],
         gitanePlayedRound: null,
         doubleVoteId: null,
+        renewedFirstNightRoleId: null,
       };
       // Valider avant de toucher aux parties existantes : si l'état
       // construit était invalide, rien ne serait supprimé.

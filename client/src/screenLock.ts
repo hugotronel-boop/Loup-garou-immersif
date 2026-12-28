@@ -21,80 +21,161 @@
 // wait (30 s, then doubling, capped at 5 min) that survives a reload:
 // four digits must not be brute-forceable by tapping through the pad
 // while the phone circulates.
+//
+// Multi-tab rule (passage 51): localStorage is the source of truth
+// whenever it answers. The in-memory copies are ONLY a fallback for
+// storage that throws or silently drops writes (private browsing,
+// blocked cookies) — they must never shadow a newer code, lock or
+// attempt count written by another tab of the same device. A write is
+// verified by reading it back; the first failure marks storage as
+// broken for this session and memory takes over cleanly. Other tabs
+// are heard through the `storage` event (`subscribeScreenLock`), so a
+// code created/changed/reset on one screen is seen by the collective
+// screen, the locked home and the settings panel without a reload —
+// the code itself is still never displayed on a public screen.
 
 const KEY = "lg-collective-pin";
+const LOCK_KEY = "lg-collective-lock";
+const ATTEMPTS_KEY = "lg-collective-pin-attempts";
+const PROBE_KEY = "lg-collective-storage-probe";
+
 let memoryPin: string | null = null;
+let memoryLock: number | null = null;
+let memoryAttempts: { failures: number; lockedUntil: number } = { failures: 0, lockedUntil: 0 };
+let storageBroken = false;
+
+/** Read one key from localStorage. Returns `undefined` when storage is
+ *  unusable (throws / already known broken): the caller then falls
+ *  back to its in-memory copy. A stored absence is `null`, which is a
+ *  real answer — e.g. a code deleted by another tab. */
+function readStored(key: string): string | null | undefined {
+  if (storageBroken) return undefined;
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    storageBroken = true;
+    return undefined;
+  }
+}
+
+/** Write (or remove, with `null`) one key and verify by reading back:
+ *  some private modes accept `setItem` and silently drop the value.
+ *  Any failure marks storage broken; memory covers the session. */
+function writeStored(key: string, value: string | null): void {
+  if (storageBroken) return;
+  try {
+    if (value === null) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, value);
+    if (window.localStorage.getItem(key) !== value) storageBroken = true;
+  } catch {
+    storageBroken = true;
+  }
+}
+
+/** Can this device remember the code across a reload/close? False in
+ *  private browsing where storage is refused: the code then only
+ *  covers this session, and the narrator is told so when defining it
+ *  (the one case where a message is indispensable — otherwise closing
+ *  the app would silently drop the lock). */
+export function screenLockStorageAvailable(): boolean {
+  if (storageBroken) return false;
+  try {
+    window.localStorage.setItem(PROBE_KEY, "1");
+    const ok = window.localStorage.getItem(PROBE_KEY) === "1";
+    window.localStorage.removeItem(PROBE_KEY);
+    if (!ok) storageBroken = true;
+    return ok;
+  } catch {
+    storageBroken = true;
+    return false;
+  }
+}
+
+/** Is the current code actually persisted (survives a reload)? */
+export function isScreenPinPersisted(): boolean {
+  const pin = getScreenPin();
+  if (pin === null || storageBroken) return false;
+  return readStored(KEY) === pin;
+}
+
+/** Hear code / lock / attempt changes made by another tab (or window)
+ *  of this device. The callback receives no value — readers re-read
+ *  through the getters, so the code never transits an event payload
+ *  that a public screen might render. Returns an unsubscribe. */
+export function subscribeScreenLock(onChange: () => void): () => void {
+  const handler = (e: StorageEvent) => {
+    if (e.key === null || e.key === KEY || e.key === LOCK_KEY || e.key === ATTEMPTS_KEY) {
+      onChange();
+    }
+  };
+  try {
+    window.addEventListener("storage", handler);
+  } catch {
+    return () => {};
+  }
+  return () => {
+    try {
+      window.removeEventListener("storage", handler);
+    } catch {
+      // Rien à faire.
+    }
+  };
+}
 
 export function getScreenPin(): string | null {
-  if (memoryPin) return memoryPin;
-  try {
-    return window.localStorage.getItem(KEY);
-  } catch {
-    return null;
+  const stored = readStored(KEY);
+  if (stored !== undefined) {
+    memoryPin = stored;
+    return stored;
   }
+  return memoryPin;
 }
 
 export function setScreenPin(pin: string | null): void {
   memoryPin = pin;
-  try {
-    if (pin) window.localStorage.setItem(KEY, pin);
-    else window.localStorage.removeItem(KEY);
-  } catch {
-    // Private mode: the in-memory copy above still covers this session.
-  }
+  writeStored(KEY, pin);
 }
-
-const LOCK_KEY = "lg-collective-lock";
-let memoryLock: number | null = null;
 
 /** The game this device was left showing as a collective screen, if any. */
 export function getCollectiveLockGameId(): number | null {
-  if (memoryLock !== null) return memoryLock;
-  try {
-    const raw = window.localStorage.getItem(LOCK_KEY);
-    const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
-    return Number.isFinite(parsed) ? parsed : null;
-  } catch {
-    return null;
+  const stored = readStored(LOCK_KEY);
+  if (stored !== undefined) {
+    const parsed = stored ? Number.parseInt(stored, 10) : Number.NaN;
+    memoryLock = Number.isFinite(parsed) ? parsed : null;
+    return memoryLock;
   }
+  return memoryLock;
 }
 
 export function setCollectiveLockGameId(id: number | null): void {
   memoryLock = id;
-  try {
-    if (id !== null) window.localStorage.setItem(LOCK_KEY, String(id));
-    else window.localStorage.removeItem(LOCK_KEY);
-  } catch {
-    // Private mode: the in-memory copy above still covers this session.
-  }
+  writeStored(LOCK_KEY, id === null ? null : String(id));
 }
 
-const ATTEMPTS_KEY = "lg-collective-pin-attempts";
-let memoryAttempts: { failures: number; lockedUntil: number } = { failures: 0, lockedUntil: 0 };
-
 function readAttempts(): { failures: number; lockedUntil: number } {
-  try {
-    const raw = window.localStorage.getItem(ATTEMPTS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as { failures?: number; lockedUntil?: number };
-      return {
+  const stored = readStored(ATTEMPTS_KEY);
+  if (stored !== undefined) {
+    if (stored === null) {
+      memoryAttempts = { failures: 0, lockedUntil: 0 };
+      return memoryAttempts;
+    }
+    try {
+      const parsed = JSON.parse(stored) as { failures?: number; lockedUntil?: number };
+      memoryAttempts = {
         failures: typeof parsed.failures === "number" ? parsed.failures : 0,
         lockedUntil: typeof parsed.lockedUntil === "number" ? parsed.lockedUntil : 0,
       };
+      return memoryAttempts;
+    } catch {
+      return memoryAttempts;
     }
-  } catch {
-    // Private mode: the in-memory copy below still covers this session.
   }
   return memoryAttempts;
 }
 
 function writeAttempts(value: { failures: number; lockedUntil: number }): void {
   memoryAttempts = value;
-  try {
-    window.localStorage.setItem(ATTEMPTS_KEY, JSON.stringify(value));
-  } catch {
-    // Private mode: the in-memory copy above still covers this session.
-  }
+  writeStored(ATTEMPTS_KEY, JSON.stringify(value));
 }
 
 /** Milliseconds to wait before the code pad accepts another try (0 = free). */

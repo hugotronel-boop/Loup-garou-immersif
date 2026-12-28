@@ -81,12 +81,25 @@ export function useWakeLock(active: boolean): void {
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") acquire();
     };
+    // Restauration depuis le cache arrière-avant (retour système) et
+    // reprise de focus : `visibilitychange` n'est pas toujours livré
+    // dans ces cas, alors que le système a relâché le verrou pendant
+    // le gel. Réacquérir ici aussi — `acquire` est gardé (verrou déjà
+    // tenu ou demande en cours : rien ne se passe).
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) acquire();
+    };
+    const onFocus = () => acquire();
 
     acquire();
     document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("focus", onFocus);
     return () => {
       disposed = true;
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener("focus", onFocus);
       const held = sentinel;
       sentinel = null;
       if (held && !held.released) void held.release().catch(() => undefined);

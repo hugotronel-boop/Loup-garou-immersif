@@ -59,6 +59,9 @@ interface WalkerState {
   wasMoving: boolean;
   lastStepAt: number;
   stepIndex: number;
+  /** Pas dû refusé par le budget, en réessai : compté une seule
+   *  fois dans les statistiques, pas à chaque image. */
+  retryingDue: boolean;
 }
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -157,6 +160,7 @@ export class FootstepScheduler {
           wasMoving: false,
           lastStepAt: -Infinity,
           stepIndex: 0,
+          retryingDue: false,
         };
         this.walkers.set(source.id, state);
       }
@@ -167,6 +171,7 @@ export class FootstepScheduler {
         // reposera un pied presque tout de suite, pas après une
         // demi-foulée de silence.
         state.wasMoving = false;
+        state.retryingDue = false;
         continue;
       }
       if (!state.wasMoving) {
@@ -209,11 +214,21 @@ export class FootstepScheduler {
     const footfalls: Footfall[] = [];
     for (const { source, state } of due) {
       if (this.budget < 1 || nowMs - this.lastEmittedAt < MIN_GLOBAL_INTERVAL_MS) {
-        this.droppedCount += 1;
+        if (!state.retryingDue) this.droppedCount += 1;
+        state.retryingDue = true;
+        // Pas dû mais refusé par le budget / l'intervalle global :
+        // sa phase n'est pas consommée, il réessaiera à l'image
+        // suivante — comme le plafond de cadence par personnage
+        // (MIN_STEP_INTERVAL_MS) ci-dessus. Le tri par priorité et
+        // ancienneté, le budget (MAX_BURST) et l'intervalle global
+        // continuent de borner la sortie : les réessais ne partent
+        // ni en rafale synchronisée ni au-delà du budget.
+        state.phase = 1;
         continue;
       }
       this.budget -= 1;
       this.lastEmittedAt = nowMs;
+      state.retryingDue = false;
       state.lastStepAt = nowMs;
       state.stepIndex += 1;
       this.emittedCount += 1;

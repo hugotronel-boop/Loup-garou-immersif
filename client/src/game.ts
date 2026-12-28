@@ -10,6 +10,7 @@
 
 import type { GameState } from "../../server/src/actions";
 import { clampWithEllipsis, pluralFr } from "./text";
+import { playerNameKey } from "./search";
 
 export type { GameState };
 export type Player = GameState["players"][number];
@@ -31,7 +32,7 @@ export interface RoleDef {
 
 export const ROLES: RoleDef[] = [
   { id: "loup_garou", name: "Loup-Garou", camp: "loups", nightOrder: 50, description: "Chaque nuit, les Loups-Garous se réveillent ensemble et désignent une victime à dévorer." },
-  { id: "grand_mechant_loup", name: "Grand Méchant Loup", camp: "loups", nightOrder: 55, max: 1, description: "Tant qu’aucun Loup-Garou, Enfant Sauvage ou Chien-Loup devenu loup n’est éliminé, il se réveille seul une seconde fois et peut dévorer une deuxième victime." },
+  { id: "grand_mechant_loup", name: "Grand Méchant Loup", camp: "loups", nightOrder: 55, max: 1, description: "Tant qu’aucun Loup-Garou, Enfant Sauvage ou Chien-Loup n’est éliminé, il se réveille seul une seconde fois et peut dévorer une deuxième victime." },
   { id: "infect_pere_des_loups", name: "Infect Père des Loups", camp: "loups", nightOrder: 53, max: 1, description: "Chasse avec la meute. Une seule fois dans la partie, au lieu de dévorer, il peut infecter la victime : elle survit mais devient secrètement un Simple Loup-Garou. L’infection ne fonctionne pas sur l’Ancien lors de sa première morsure." },
   { id: "loup_blanc", name: "Loup-Garou Blanc", camp: "solo", nightOrder: 52, max: 1, description: "Chaque nuit, il dévore avec la meute. Une nuit sur deux, il se réveille seul et peut éliminer un Loup-Garou. Son but : rester le seul survivant du village." },
   { id: "villageois", name: "Simple Villageois", camp: "village", nightOrder: null, description: "Aucun pouvoir particulier : son arme est la discussion et le vote du jour." },
@@ -42,8 +43,8 @@ export const ROLES: RoleDef[] = [
   { id: "cupidon", name: "Cupidon", camp: "village", nightOrder: 10, firstNightOnly: true, max: 1, description: "La première nuit, il désigne deux amoureux. Si l’un meurt, l’autre meurt de chagrin." },
   { id: "petite_fille", name: "Petite Fille", camp: "village", nightOrder: null, max: 1, description: "Elle peut entrouvrir les yeux pendant le tour des Loups-Garous pour tenter de les identifier." },
   { id: "voleur", name: "Voleur", camp: "village", nightOrder: 5, firstNightOnly: true, max: 1, description: "Quand il est en jeu, on ajoute deux cartes Simple Villageois au paquet : deux cartes restent donc non distribuées, posées au centre. La première nuit, il peut échanger sa carte contre l’une des deux. Si les deux cartes restantes sont des Loups-Garous, il est obligé d’échanger contre un des deux Loups-Garous." },
-  { id: "salvateur", name: "Salvateur", camp: "village", nightOrder: 26, max: 1, description: "Chaque nuit, appelé avant les Loups-Garous, il désigne un joueur à protéger : ce joueur ne peut pas être dévoré cette nuit-là, même si les loups l’ont désigné. Il peut se protéger lui-même, mais jamais le même joueur deux nuits de suite." },
-  { id: "ancien", name: "Ancien", camp: "village", nightOrder: null, max: 1, description: "Il survit à la première attaque des Loups-Garous. S’il est éliminé par le village, tous les villageois perdent leur pouvoir." },
+  { id: "salvateur", name: "Salvateur", camp: "village", nightOrder: 26, max: 1, description: "Chaque nuit, appelé avant les Loups-Garous, il désigne un joueur à protéger : ce joueur ne peut pas être dévoré cette nuit-là, même si les loups l’ont désigné. Il peut se protéger lui-même, mais jamais le même joueur deux nuits de suite. Sa protection ne protège ni de l’infection de l’Infect Père des Loups, ni du charme du Joueur de Flûte." },
+  { id: "ancien", name: "Ancien", camp: "village", nightOrder: null, max: 1, description: "Il survit à la première attaque des Loups-Garous. Si la Sorcière le soigne avec sa potion de vie, il récupère une vie. S’il est éliminé par le village, tous les villageois perdent leur pouvoir." },
   { id: "renard", name: "Renard", camp: "village", nightOrder: 14, max: 1, description: "Chaque nuit, il flaire un groupe de trois voisins : il sait s’il contient un loup. Sinon, il perd son pouvoir." },
   { id: "enfant_sauvage", name: "Enfant Sauvage", camp: "village", nightOrder: 19, firstNightOnly: true, max: 1, description: "La première nuit, il choisit un modèle. Si ce modèle meurt, il devient Loup-Garou." },
   { id: "chien_loup", name: "Chien-Loup", camp: "village", nightOrder: 28, firstNightOnly: true, max: 1, description: "La première nuit, juste avant l’appel de la meute, il choisit de rester villageois fidèle ou de devenir Loup-Garou." },
@@ -54,12 +55,12 @@ export const ROLES: RoleDef[] = [
   { id: "comedien", name: "Comédien", camp: "village", nightOrder: 7, max: 1, description: "Avant la partie, le meneur choisit 3 cartes à pouvoirs spéciaux posées au centre. Chaque nuit, le Comédien peut en désigner une et emprunter son pouvoir jusqu’à la nuit suivante : la carte utilisée est retirée pour les nuits suivantes. Il est rappelé à l’appel du rôle emprunté même si le vrai rôle est absent ou mort — seul, il exerce alors le pouvoir. Si le vrai rôle est en vie, ils se réveillent ensemble et partagent un seul pouvoir : une seule carte sondée pour la Voyante et le Comédien-Voyante, des potions communes pour la Sorcière. Un rôle sans appel de nuit (Chasseur, Ancien, Idiot…) lui donne son pouvoir passif jusqu’à la nuit suivante." },
   { id: "corbeau", name: "Corbeau", camp: "village", nightOrder: 22, max: 1, description: "Chaque nuit, avant le réveil des Loups-Garous, il désigne un joueur suspect : ce joueur aura automatiquement deux voix de plus contre lui au prochain vote du village." },
   { id: "pyromane", name: "Pyromane", camp: "village", nightOrder: 24, max: 1, hidden: true, description: "Une seule fois dans la partie, il désigne un bâtiment à incendier : au matin, le bâtiment est retiré et son occupant devient Vagabond. Si le bâtiment abritait la victime des loups, le premier Loup-Garou à droite de la victime est carbonisé et il n’y a pas de victime." },
-  { id: "idiot", name: "Idiot du Village", camp: "village", nightOrder: null, max: 1, description: "Si le village vote contre lui, il retourne sa carte et est gracié : il continue à jouer mais perd son droit de vote. Dévoré ou abattu par le Chasseur, il est éliminé normalement." },
+  { id: "idiot", name: "Idiot du Village", camp: "village", nightOrder: null, max: 1, description: "Si le village vote contre lui, il retourne sa carte et est gracié : il continue à jouer mais perd son droit de vote. S’il était Maire, sa fonction est définitivement perdue, sans succession. Dévoré ou abattu par le Chasseur, il est éliminé normalement." },
   { id: "montreur_d_ours", name: "Montreur d’Ours", camp: "village", nightOrder: null, max: 1, description: "Il ne se réveille pas la nuit. Chaque matin, au réveil de tout le village, juste après la révélation des victimes, si un Loup-Garou vivant est l’un de ses deux voisins, son ours grogne : « grrrr », un loup est tout près." },
   { id: "juge_begue", name: "Juge Bègue", camp: "village", nightOrder: 16, firstNightOnly: true, max: 1, description: "La première nuit, il montre au meneur son signe secret. Une seule fois dans la partie, lors d’un vote du village, il peut exiger deux votes consécutifs et deux éliminations." },
   { id: "deux_soeurs", name: "Deux Sœurs", camp: "village", nightOrder: 17, max: 2, description: "Chaque nuit, elles se réveillent ensemble et se reconnaissent. À prendre par paire (0 ou 2 cartes)." },
   { id: "trois_freres", name: "Trois Frères", camp: "village", nightOrder: 18, max: 3, description: "Chaque nuit, ils se réveillent ensemble et se reconnaissent. À prendre par trio (0 ou 3 cartes)." },
-  { id: "servante", name: "Servante Dévouée", camp: "village", nightOrder: null, max: 1, description: "Avant que la carte du joueur éliminé par le vote soit révélée, elle peut prendre sa place : elle perd sa carte, prend celle du mort sans la dévoiler et endosse son rôle jusqu’à la fin. Interdit si elle est amoureuse." },
+  { id: "servante", name: "Servante Dévouée", camp: "village", nightOrder: null, max: 1, description: "Avant que la carte du joueur éliminé par le vote soit révélée, elle peut prendre sa place : elle perd sa carte, prend celle du mort sans la dévoiler et endosse son rôle jusqu’à la fin, capacité totalement renouvelée comme s’il s’agissait de la première nuit. Si elle était charmée ou Maire, elle ne l’est plus. Interdit si elle est amoureuse." },
   { id: "sectaire", name: "Abominable Sectaire", camp: "solo", nightOrder: null, max: 1, description: "Avant la partie, le meneur divise le village en deux groupes. Le Sectaire doit éliminer tous les joueurs du groupe qu’il déteste pour gagner seul. Il n’a pas de pouvoir particulier." },
   { id: "gitane", name: "Gitane", camp: "village", nightOrder: 65, max: 1, description: "Chaque nuit, elle choisit l’une de ses cartes numérotées encore disponibles (1, 2, 3, 4) : la carte choisie est retirée pour les nuits suivantes — si elle a pris la 2, il restera 1, 3 et 4 — et le reste se joue en vrai, autour de la table. Elle peut aussi désigner un habitant qui deviendra Spirite le matin suivant." },
 ];
@@ -218,6 +219,7 @@ export function newGameState(title: string): GameState {
     gitaneCards: [1, 2, 3, 4],
     gitanePlayedRound: null,
     doubleVoteId: null,
+    renewedFirstNightRoleId: null,
   };
 }
 
@@ -244,9 +246,20 @@ export function newGameState(title: string): GameState {
  * `comedienCentreCards`), ou une composition qui ne correspond plus
  * au nombre de joueurs.
  */
+/**
+ * Cartes du Comédien restaurées entières (recommencer, Servante qui
+ * devient Comédienne) : les 3 cartes du centre mémorisées à la
+ * préparation quand elles sont connues au complet ; sinon — partie
+ * d'avant `comedienCentreCards`, préparation interrompue — les cartes
+ * restantes telles quelles, jamais effacées par un centre vide ou
+ * incomplet.
+ */
+export function restoredComedienCards(centreCards: string[], remainingCards: string[]): string[] {
+  return centreCards.length === 3 ? [...centreCards] : [...remainingCards];
+}
+
 export function restartGameState(state: GameState): GameState {
-  const centreCards =
-    state.comedienCentreCards.length === 3 ? [...state.comedienCentreCards] : [...state.comedienCards];
+  const centreCards = restoredComedienCards(state.comedienCentreCards, state.comedienCards);
   const hasComedien = (state.composition["comedien"] ?? 0) > 0;
   const hasVoleur = (state.composition["voleur"] ?? 0) > 0;
   const totalCards = Object.values(state.composition).reduce((a, b) => a + b, 0);
@@ -496,16 +509,75 @@ function clampInt(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.trunc(value) || min));
 }
 
+/* Bornage défensif : l'état qui part vers le serveur peut venir d'un
+ * onglet ancien, d'un état en attente relu du stockage local ou d'une
+ * version antérieure — champs absents, types approximatifs, références
+ * trop longues. Chaque champ est donc relu avec la même tolérance que
+ * la relecture serveur : un état valide traverse à l'identique, un état
+ * abîmé ressort dans les bornes du schéma, jamais en exception. */
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+function asArray(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+function boolOr(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback;
+}
+function refOr(value: unknown, max: number): string | null {
+  return typeof value === "string" && value.length > 0 ? clampText(value, max) : null;
+}
+function enumOr<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
+  return typeof value === "string" && (allowed as readonly string[]).includes(value)
+    ? (value as T)
+    : fallback;
+}
+/** Un identifiant borné et unique dans sa liste : après troncature à
+ *  64 caractères, deux identifiants longs à préfixe commun ne doivent
+ *  pas fusionner (références, clés React, édition par id). */
+function uniqueBoundedId(value: unknown, seen: Set<string>, prefix: string): string {
+  let id = typeof value === "string" && value.length > 0 ? clampText(value, 64) : uid(prefix);
+  if (seen.has(id)) {
+    let n = 2;
+    while (seen.has(`${id.slice(0, 60)}-${n}`)) n++;
+    id = `${id.slice(0, 60)}-${n}`;
+  }
+  seen.add(id);
+  return id;
+}
+
+const PHASE_VALUES = [
+  "setup_players", "setup_roles", "assign", "mayor_election", "night", "dawn",
+  "day_debate", "day_vote", "hunter_shot", "mayor_succession", "game_over",
+] as const;
+const SCENE_VALUES = [
+  "day", "night", "wolves", "seer", "witch", "dawn", "vote",
+  "victory_village", "victory_wolves", "title",
+] as const;
+const WINNER_VALUES = [
+  "village", "loups", "amoureux", "ange", "joueur_de_flute", "loup_blanc", "sectaire", "aucun",
+] as const;
+const DISPLAY_MODE_VALUES = ["projection", "appareil_unique", "sans_ecran", "table"] as const;
+
 /** Le journal ramené dans ses bornes : textes coupés à 2000 caractères
- *  (ellipse visible), et au-delà de 1200 entrées, les plus anciennes
- *  retirées derrière une entrée de tête qui le dit et les compte —
- *  jamais de perte silencieuse. */
+ *  (ellipse visible), identifiants uniques, et au-delà de 1200 entrées,
+ *  les plus anciennes retirées derrière une entrée de tête qui le dit
+ *  et les compte — jamais de perte silencieuse. */
 export function boundJournal(entries: GameState["journal"]): GameState["journal"] {
-  const bounded = entries.map((entry) => ({
-    ...entry,
-    round: clampInt(entry.round, 0, 999),
-    text: clampText(entry.text || "—", JOURNAL_TEXT_MAX),
-  }));
+  const seen = new Set<string>();
+  const bounded = asArray(entries)
+    .filter((e) => e !== null && typeof e === "object" && !Array.isArray(e))
+    .map((raw) => {
+      const entry = asRecord(raw);
+      return {
+        id: uniqueBoundedId(entry.id, seen, "j"),
+        round: clampInt(typeof entry.round === "number" ? entry.round : 0, 0, 999),
+        text: clampText(typeof entry.text === "string" && entry.text ? entry.text : "—", JOURNAL_TEXT_MAX),
+      };
+    });
   if (bounded.length <= JOURNAL_MAX_ENTRIES) return bounded;
   // Une entrée de tête d'un bornage précédent porte déjà un compte :
   // on l'additionne au lieu de le remettre à un.
@@ -517,8 +589,7 @@ export function boundJournal(entries: GameState["journal"]): GameState["journal"
   // l'apostrophe typographique et l'espace insécable.
   const headMatch = head ? /^Journal borné pour l['’]enregistrement\s*:\s*(\d+) ancienne/.exec(head.text) : null;
   if (head && headMatch) {
-    const match = headMatch;
-    alreadyDropped = match ? Number(match[1]) : 0;
+    alreadyDropped = Number(headMatch[1]);
     rest = bounded.slice(1);
   }
   const dropped = rest.length - (JOURNAL_MAX_ENTRIES - 1);
@@ -534,8 +605,10 @@ export function boundJournal(entries: GameState["journal"]): GameState["journal"
   ];
 }
 
-function boundAnnouncementLines(lines: string[]): string[] {
-  const clamped = lines.map((line) => clampText(line, 200));
+function boundAnnouncementLines(lines: unknown): string[] {
+  const clamped = asArray(lines)
+    .filter((line): line is string => typeof line === "string")
+    .map((line) => clampText(line, 200));
   if (clamped.length <= ANNOUNCEMENT_MAX_LINES) return clamped;
   // Au-delà du plafond, les lignes en trop fusionnent dans la dernière
   // (coupée avec ellipse si besoin) : le journal garde le détail.
@@ -544,76 +617,237 @@ function boundAnnouncementLines(lines: string[]): string[] {
   return [...head, clampText(tail, 200)];
 }
 
-const boundIds = (ids: string[]): string[] => ids.slice(0, 47).map((id) => clampText(id, 64));
+const boundIds = (ids: unknown): string[] =>
+  asArray(ids)
+    .filter((id): id is string => typeof id === "string" && id.length > 0)
+    .slice(0, 47)
+    .map((id) => clampText(id, 64));
+
+const boundCards = (cards: unknown, max: number): string[] =>
+  asArray(cards)
+    .filter((c): c is string => typeof c === "string" && c.length > 0)
+    .slice(0, max)
+    .map((c) => clampText(c, 40));
+
+function boundPlayedRound(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1
+    ? clampInt(value, 1, 999)
+    : null;
+}
 
 /** Tout l'état ramené dans les bornes du schéma serveur, pour qu'aucune
  *  sauvegarde ne puisse échouer sur une limite de taille ou de longueur,
- *  même en très longue partie à 47 joueurs. Idempotent. */
+ *  même en très longue partie à 47 joueurs, et même parti d'un état
+ *  ancien ou abîmé (champs absents, types approximatifs). Idempotent ;
+ *  identité sur un état valide. */
 export function boundGameState(state: GameState): GameState {
-  return {
-    ...state,
+  const raw = asRecord(state);
+  const options = asRecord(raw.options);
+  const nightRaw = asRecord(raw.night);
+  const seenPlayerIds = new Set<string>();
+  const players = asArray(raw.players)
+    .filter((p) => p !== null && typeof p === "object" && !Array.isArray(p))
+    .slice(0, 47)
+    .map((rawPlayer) => {
+      const p = asRecord(rawPlayer);
+      return {
+        id: uniqueBoundedId(p.id, seenPlayerIds, "p"),
+        name: clampText(typeof p.name === "string" ? p.name.trim() || "Joueur" : "Joueur", 40),
+        roleId: refOr(p.roleId, 40),
+        alive: boolOr(p.alive, true),
+        isMayor: boolOr(p.isMayor, false),
+        loverId: refOr(p.loverId, 64),
+        deathCause: typeof p.deathCause === "string" ? clampText(p.deathCause, 120) : null,
+        idiotRevealed: boolOr(p.idiotRevealed, false),
+      };
+    });
+  // Composition bornée en nombre d'entrées (catalogue 32 rôles + alias
+  // « garde » : 40 laisse les anciennes parties légitimes intactes),
+  // rôles connus d'abord pour ne jamais perdre une vraie carte.
+  const compositionEntries = Object.entries(asRecord(raw.composition))
+    .filter(([roleId]) => roleId.length > 0)
+    .sort(([a], [b]) => Number(Boolean(ROLE_MAP[b] || b === "garde")) - Number(Boolean(ROLE_MAP[a] || a === "garde")))
+    .slice(0, 40);
+  const announcementRaw =
+    raw.announcement !== null && typeof raw.announcement === "object" && !Array.isArray(raw.announcement)
+      ? asRecord(raw.announcement)
+      : null;
+  const voteRevealRaw =
+    raw.voteReveal !== null &&
+    typeof raw.voteReveal === "object" &&
+    !Array.isArray(raw.voteReveal) &&
+    typeof asRecord(raw.voteReveal).playerId === "string"
+      ? asRecord(raw.voteReveal)
+      : null;
+  const bounded: GameState = {
+    version: 1,
+    revision:
+      typeof raw.revision === "number" && Number.isFinite(raw.revision)
+        ? Math.max(0, Math.trunc(raw.revision))
+        : 0,
     // Révélation des rôles éliminés et élection du Maire sont
     // obligatoires : tout état qui part vers l'écran ou le serveur les
     // porte actives, même parti d'un onglet resté sur un ancien état
     // qui les avait décochées (le serveur force aussi à la lecture et
     // à l'écriture — ici, l'état local optimiste ne peut plus les
     // contredire entre deux sondages).
-    options: { ...state.options, revealRoleOnDeath: true, mayorEnabled: true },
-    title: clampText(state.title.trim() || "Partie", 80),
-    round: clampInt(state.round, 1, 999),
-    players: state.players.slice(0, 47).map((p) => ({
-      ...p,
-      name: clampText(p.name.trim() || "Joueur", 40),
-      deathCause: p.deathCause === null ? null : clampText(p.deathCause, 120),
-    })),
+    options: {
+      revealRoleOnDeath: true,
+      mayorEnabled: true,
+      displayMode: enumOr(options.displayMode, DISPLAY_MODE_VALUES, "projection"),
+    },
+    title: clampText(typeof raw.title === "string" ? raw.title.trim() || "Partie" : "Partie", 80),
+    phase: enumOr(raw.phase, PHASE_VALUES, players.length === 0 ? "setup_players" : "day_debate"),
+    round: clampInt(typeof raw.round === "number" ? raw.round : 1, 1, 999),
+    players,
     composition: Object.fromEntries(
-      Object.entries(state.composition).map(([roleId, n]) => [
+      compositionEntries.map(([roleId, n]) => [
         clampText(roleId, 40),
-        clampInt(n, 0, 47),
+        clampInt(typeof n === "number" ? n : 0, 0, 47),
       ]),
     ),
-    tableLayout: state.tableLayout.slice(0, 47).map((place) => ({
-      ...place,
-      x: Math.min(1, Math.max(0, place.x)),
-      y: Math.min(1, Math.max(0, place.y)),
-    })),
-    nightStepIndex: clampInt(state.nightStepIndex, 0, 50),
-    night: { ...state.night, charmedTonightIds: boundIds(state.night.charmedTonightIds) },
-    charmedIds: boundIds(state.charmedIds),
-    sectaireHated: boundIds(state.sectaireHated),
-    comedienCards: state.comedienCards.slice(0, 3),
-    comedienCentreCards: state.comedienCentreCards.slice(0, 3),
-    noVoteIds: boundIds(state.noVoteIds),
-    voleurCards: state.voleurCards.slice(0, 2),
-    pendingKnightWolfIds: boundIds(state.pendingKnightWolfIds),
-    rustDeathIds: boundIds(state.rustDeathIds),
-    lastNightDeaths: boundIds(state.lastNightDeaths),
-    pendingHunterIds: boundIds(state.pendingHunterIds),
-    journal: boundJournal(state.journal),
-    sceneText: clampText(state.sceneText, 600),
-    announcement: state.announcement
+    tableLayout: asArray(raw.tableLayout)
+      .filter((place) => place !== null && typeof place === "object" && !Array.isArray(place))
+      .slice(0, 47)
+      .flatMap((rawPlace) => {
+        const place = asRecord(rawPlace);
+        const playerId = refOr(place.playerId, 64);
+        if (!playerId) return [];
+        const coord = (v: unknown) =>
+          typeof v === "number" && Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0.5;
+        return [{ playerId, x: coord(place.x), y: coord(place.y) }];
+      }),
+    mayorId: refOr(raw.mayorId, 64),
+    nightStepIndex: clampInt(typeof raw.nightStepIndex === "number" ? raw.nightStepIndex : 0, 0, 50),
+    nightfallAllHomePending: boolOr(raw.nightfallAllHomePending, false),
+    night: {
+      wolfVictimId: refOr(nightRaw.wolfVictimId, 64),
+      gmlVictimId: refOr(nightRaw.gmlVictimId, 64),
+      seerTargetId: refOr(nightRaw.seerTargetId, 64),
+      witchSaved: boolOr(nightRaw.witchSaved, false),
+      witchPoisonId: refOr(nightRaw.witchPoisonId, 64),
+      guardTargetId: refOr(nightRaw.guardTargetId, 64),
+      foxLostPower: boolOr(nightRaw.foxLostPower, false),
+      whiteWolfVictimId: refOr(nightRaw.whiteWolfVictimId, 64),
+      infect: boolOr(nightRaw.infect, false),
+      witchSavedVictimId: refOr(nightRaw.witchSavedVictimId, 64),
+      spiriteId: refOr(nightRaw.spiriteId, 64),
+      foxTargetId: refOr(nightRaw.foxTargetId, 64),
+      charmedTonightIds: boundIds(nightRaw.charmedTonightIds),
+    },
+    witchLifeUsed: boolOr(raw.witchLifeUsed, false),
+    witchDeathUsed: boolOr(raw.witchDeathUsed, false),
+    ancienSurvived: boolOr(raw.ancienSurvived, false),
+    renardPowerLost: boolOr(raw.renardPowerLost, false),
+    charmedIds: boundIds(raw.charmedIds),
+    infectUsed: boolOr(raw.infectUsed, false),
+    pyromaneUsed: boolOr(raw.pyromaneUsed, false),
+    crowTargetId: refOr(raw.crowTargetId, 64),
+    judgeUsed: boolOr(raw.judgeUsed, false),
+    secondVotePending: boolOr(raw.secondVotePending, false),
+    sectaireHated: boundIds(raw.sectaireHated),
+    comedienCards: boundCards(raw.comedienCards, 3),
+    comedienCentreCards: boundCards(raw.comedienCentreCards, 3),
+    comedienPlayedRound: boundPlayedRound(raw.comedienPlayedRound),
+    noVoteIds: boundIds(raw.noVoteIds),
+    boucDesignationPending: boolOr(raw.boucDesignationPending, false),
+    voleurCards: boundCards(raw.voleurCards, 2),
+    enfantModeleId: refOr(raw.enfantModeleId, 64),
+    pendingKnightWolfId: refOr(raw.pendingKnightWolfId, 64),
+    pendingKnightWolfIds: boundIds(raw.pendingKnightWolfIds),
+    rustDeathIds: boundIds(raw.rustDeathIds),
+    villagePowersLost: boolOr(raw.villagePowersLost, false),
+    prevGuardTargetId: refOr(raw.prevGuardTargetId, 64),
+    lastNightDeaths: boundIds(raw.lastNightDeaths),
+    pendingHunterId: refOr(raw.pendingHunterId, 64),
+    pendingHunterIds: boundIds(raw.pendingHunterIds),
+    pendingMayorDeath: boolOr(raw.pendingMayorDeath, false),
+    chainFrom: raw.chainFrom === "dawn" || raw.chainFrom === "vote" || raw.chainFrom === "vote_resume" ? raw.chainFrom : null,
+    winner:
+      typeof raw.winner === "string" && (WINNER_VALUES as readonly string[]).includes(raw.winner)
+        ? (raw.winner as GameState["winner"])
+        : null,
+    journal: boundJournal(raw.journal as GameState["journal"]),
+    scene: enumOr(raw.scene, SCENE_VALUES, "day"),
+    sceneText: clampText(typeof raw.sceneText === "string" ? raw.sceneText : "", 600),
+    announcement: announcementRaw
       ? {
-          ...state.announcement,
-          title: clampText(state.announcement.title, 120),
-          lines: boundAnnouncementLines(state.announcement.lines),
+          title: clampText(typeof announcementRaw.title === "string" ? announcementRaw.title : "", 120),
+          lines: boundAnnouncementLines(announcementRaw.lines),
+          roleId: refOr(announcementRaw.roleId, 40),
         }
       : null,
-    manualImage: state.manualImage === null ? null : clampText(state.manualImage, 80),
-    voteReveal: state.voteReveal
+    manualImage: refOr(raw.manualImage, 80),
+    voteReveal: voteRevealRaw
       ? {
-          ...state.voteReveal,
-          name: clampText(state.voteReveal.name, 40),
-          title: clampText(state.voteReveal.title, 120),
-          lines: boundAnnouncementLines(state.voteReveal.lines),
-          round: clampInt(state.voteReveal.round, 1, 999),
+          playerId: clampText(voteRevealRaw.playerId as string, 64),
+          name: clampText(
+            typeof voteRevealRaw.name === "string" ? voteRevealRaw.name.trim() || "Joueur" : "Joueur",
+            40,
+          ),
+          roleId: refOr(voteRevealRaw.roleId, 40),
+          servanteSwap: boolOr(voteRevealRaw.servanteSwap, false),
+          title: clampText(typeof voteRevealRaw.title === "string" ? voteRevealRaw.title : "", 120),
+          lines: boundAnnouncementLines(voteRevealRaw.lines),
+          round: clampInt(typeof voteRevealRaw.round === "number" ? voteRevealRaw.round : 1, 1, 999),
         }
       : null,
-    nightStepPlan: state.nightStepPlan.slice(0, 40).map((step) => ({
-      key: clampText(step.key, 40),
-      title: clampText(step.title, 80),
-    })),
-    gitaneCards: state.gitaneCards.slice(0, 4),
+    nightStepPlan: asArray(raw.nightStepPlan)
+      .filter((step) => step !== null && typeof step === "object" && !Array.isArray(step))
+      .slice(0, 40)
+      .map((rawStep) => {
+        const step = asRecord(rawStep);
+        const key = clampText(typeof step.key === "string" ? step.key : "", 40);
+        return {
+          key,
+          // Un plan figé par une ancienne version nommait la carte
+          // empruntée : le titre repart générique dès la sauvegarde.
+          title: BORROWED_STEP_KEYS.has(key)
+            ? "Le Comédien"
+            : clampText(typeof step.title === "string" ? step.title : "", 80),
+        };
+      }),
+    nightStepKey: refOr(raw.nightStepKey, 40),
+    comedienBorrowedRoleId: refOr(raw.comedienBorrowedRoleId, 40),
+    gitaneCards: Array.isArray(raw.gitaneCards)
+      ? [...new Set(raw.gitaneCards.filter((n): n is number => typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 4))].slice(0, 4)
+      : [1, 2, 3, 4],
+    gitanePlayedRound: boundPlayedRound(raw.gitanePlayedRound),
+    doubleVoteId: refOr(raw.doubleVoteId, 64),
+    renewedFirstNightRoleId: refOr(raw.renewedFirstNightRoleId, 40),
   };
+  // L'appel projeté d'un tour personnel du Comédien ne nomme jamais la
+  // carte empruntée, même relu d'un état enregistré par une ancienne
+  // version qui l'écrivait en toutes lettres dans sceneText.
+  if (bounded.nightStepKey && BORROWED_STEP_KEYS.has(bounded.nightStepKey)) {
+    const step = nightSteps(bounded).find((s) => s.key === bounded.nightStepKey);
+    bounded.sceneText = step ? step.call : "Comédien, rendormez-vous.";
+  }
+  return bounded;
+}
+
+/**
+ * Un état en attente relu du stockage local (sauvegarde interrompue,
+ * version antérieure, stockage abîmé) : réparé avec la même tolérance
+ * qu'un état relu du serveur, ou abandonné proprement (null) si
+ * l'essentiel manque — on ne fabrique jamais un état vide qui écraserait
+ * la vraie partie au renvoi. L'essentiel : joueurs, révision, phase,
+ * nuit et titre lisibles ; le reste est borné et assaini.
+ */
+export function repairPendingGameState(raw: unknown): GameState | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (!Array.isArray(r.players)) return null;
+  if (typeof r.revision !== "number" || !Number.isFinite(r.revision) || r.revision < 0) return null;
+  if (!(PHASE_VALUES as readonly string[]).includes(r.phase as string)) return null;
+  if (typeof r.round !== "number" || !Number.isFinite(r.round)) return null;
+  if (typeof r.title !== "string" || r.title.trim().length === 0) return null;
+  const validPlayers = r.players.filter(
+    (p) => p !== null && typeof p === "object" && !Array.isArray(p),
+  );
+  if (r.players.length > 0 && validPlayers.length === 0) return null;
+  const candidate = { ...newGameState(r.title), ...(r as Partial<GameState>) };
+  return boundGameState(sanitizeGameState(boundGameState(candidate)).state);
 }
 
 export interface NightStep {
@@ -630,7 +864,17 @@ function hasAliveRole(state: GameState, roleId: string): boolean {
 }
 
 function anyPackWolfDead(state: GameState): boolean {
-  return state.players.some((p) => !p.alive && isPackWolf(p.roleId));
+  // Livret « Le Pacte » : le Grand Méchant Loup ne dévore une seconde
+  // victime que « tant qu'aucun Loup-garou, Enfant Sauvage ou
+  // Chien-Loup n'est éliminé » — l'Enfant et le Chien-Loup comptent
+  // donc dès leur élimination, même restés villageois (devenus loups,
+  // leur rôle est déjà « loup_garou »). Le Loup-Garou Blanc, solitaire,
+  // ne compte pas dans la meute.
+  return state.players.some(
+    (p) =>
+      !p.alive &&
+      (isPackWolf(p.roleId) || p.roleId === "enfant_sauvage" || p.roleId === "chien_loup"),
+  );
 }
 
 /* ------------------------------------------------------- le Comédien */
@@ -676,6 +920,40 @@ export function playerHasRolePower(state: GameState, player: Player, roleId: str
   return roleOf(player)?.id === roleId || isBorrowedRole(state, player, roleId);
 }
 
+/** Successeur du Maire possible : en vie, et pas l'Idiot gracié —
+ *  carte retournée, il ne vote plus ; lui confier la fonction (voix
+ *  double, égalités tranchées) contredirait sa grâce. Même exclusion
+ *  sur les trois surfaces et dans le moteur de succession. */
+export function isMayorSuccessorEligible(player: Player): boolean {
+  return player.alive && !player.idiotRevealed;
+}
+
+/**
+ * Libellé public du joueur gracié qui ne vote plus, aux lignes de
+ * vote (projection, écran collectif, téléphone) : « Idiot révélé »
+ * seulement quand le rôle réel est l'Idiot — sa carte est retournée,
+ * tout le village le sait. Gracié via l'Idiot emprunté du Comédien,
+ * le libellé reste générique (« Gracié · ne vote plus ») : la carte
+ * empruntée ne se nomme jamais en public, et la perte du vote
+ * survit à l'extinction de l'emprunt, donc le libellé aussi — la
+ * condition est `idiotRevealed` seul, pas le pouvoir du moment.
+ */
+export function idiotGraceLabel(player: Player): string | null {
+  if (!player.idiotRevealed) return null;
+  return player.roleId === "idiot" ? "Idiot révélé · ne vote plus" : "Gracié · ne vote plus";
+}
+
+/** Le Juge Bègue peut-il exiger son second vote à ce vote-ci ? Non
+ *  tant que le rôle renouvelé de la Servante est le Juge : elle vient
+ *  de prendre sa place au vote précédent, elle n'a pas encore montré
+ *  son signe secret au meneur — ce sera la nuit suivante, à son tour
+ *  renouvelé. Sans cela, elle exigeait un troisième vote dans la
+ *  foulée des deux premiers, signe jamais montré. Le pouvoir se
+ *  rouvre après cette nuit (le renouvellement s'éteint à l'aube). */
+export function canJudgeDemandSecondVote(state: GameState): boolean {
+  return !state.judgeUsed && state.renewedFirstNightRoleId !== "juge_begue";
+}
+
 /**
  * Le groupe que le Sectaire déteste réellement. La division est
  * désignée avant la distribution, sans savoir qui recevra la carte :
@@ -711,6 +989,54 @@ export function hasAliveTrueRole(state: GameState, roleId: string): boolean {
   return hasAliveRole(state, roleId);
 }
 
+/** Le couple d'amoureux en vie, s'il est formé de deux vivants liés
+ *  l'un à l'autre ; sinon null (aucun couple, un mort, lien cassé). */
+export function livingLovers(state: GameState): [Player, Player] | null {
+  const lovers = state.players.filter((p) => p.loverId);
+  if (lovers.length !== 2) return null;
+  const [a, b] = lovers;
+  if (!a || !b || !a.alive || !b.alive) return null;
+  return a.loverId === b.id && b.loverId === a.id ? [a, b] : null;
+}
+
+/**
+ * Cupidon peut-il (re)lier un couple à ce tour-ci ? Oui quand aucun
+ * couple de deux vivants n'existe — premier lien, mais aussi Cupidon
+ * emprunté par le Comédien ou renouvelé par la Servante quand le
+ * couple existant est mort ou cassé : sans cela aucun sélecteur ne
+ * s'affichait et l'étape des Amoureux appelait des morts. La Servante
+ * devenue Cupidon rejoue en outre la première nuit : elle relie un
+ * nouveau couple même si l'ancien est en vie. En revanche un couple
+ * de deux vivants déjà lié verrouille le tour (vrai Cupidon en vie,
+ * ou pouvoir partagé avec le Comédien : un seul couple pour les
+ * deux) — ce cas ne change pas.
+ */
+export function cupidonCanLink(state: GameState): boolean {
+  if (state.renewedFirstNightRoleId === "cupidon" && state.round > 1) return true;
+  return livingLovers(state) === null;
+}
+
+/**
+ * Lie deux vivants comme amoureux et efface les anciens loverId des
+ * non-choisis (mort de l'ancien couple, lien cassé, renouvellement) :
+ * l'étape des Amoureux n'appellera que le nouveau couple. Garde-fou
+ * du moteur : couple vivant verrouillé, choix mort, absent ou
+ * identique — rien ne change.
+ */
+export function cupidonLinkState(state: GameState, aId: string, bId: string): GameState {
+  const a = state.players.find((p) => p.id === aId);
+  const b = state.players.find((p) => p.id === bId);
+  if (!a || !b || a.id === b.id || !a.alive || !b.alive) return state;
+  if (!cupidonCanLink(state)) return state;
+  return {
+    ...state,
+    players: state.players.map((p) =>
+      p.id === a.id ? { ...p, loverId: b.id } : p.id === b.id ? { ...p, loverId: a.id } : { ...p, loverId: null },
+    ),
+    journal: journal(state, `Cupidon a lié ${a.name} et ${b.name}.`),
+  };
+}
+
 /**
  * Les rôles sans appel de nuit dont le pouvoir est passif : empruntés
  * par le Comédien, ils ne le rappellent pas à un tour de nuit ordinaire,
@@ -738,17 +1064,22 @@ export function isBorrowedPassiveRole(roleId: string | null): boolean {
 }
 
 /** Ce que le pouvoir passif emprunté fera, en une phrase, jusqu'à la
- *  nuit suivante. */
-export function borrowedPassiveNote(roleId: string): string {
+ *  nuit suivante. `round` est le tour de l'emprunt : la victoire de
+ *  l'Ange emprunté n'existe que si l'emprunt a lieu la première nuit
+ *  (le moteur exige round === 1 à l'aube, au tir et au vote), la note
+ *  ne doit pas la promettre les nuits suivantes. */
+export function borrowedPassiveNote(roleId: string, round: number): string {
   switch (roleId) {
     case "chasseur":
-      return "S’il meurt avant la nuit suivante, il abattra un joueur de son choix, comme le Chasseur.";
+      return "S’il meurt avant la nuit suivante, il pourra abattre un joueur de son choix — ou renoncer à tirer — comme le Chasseur.";
     case "petite_fille":
       return "Pendant le tour des Loups-Garous, il pourra entrouvrir les yeux pour les espionner — si les loups le surprennent, il est dévoré à la place de la victime.";
     case "ancien":
       return "Il survit à la première attaque des loups cette nuit (survie commune avec le vrai Ancien, si les deux sont visés). Éliminé par le village avant la nuit suivante, il emporte les pouvoirs de tous les villageois.";
     case "ange":
-      return "Éliminé dès ce premier tour, il remporte la partie seul, comme l’Ange. Ensuite, le pouvoir emprunté s’éteint à la nuit suivante.";
+      return round === 1
+        ? "Éliminé dès ce premier tour, il remporte la partie seul, comme l’Ange. Ensuite, le pouvoir emprunté s’éteint à la nuit suivante."
+        : "Éliminé avant la nuit suivante, il ne remporte pas la partie seul : la victoire de l’Ange ne vaut que pour une élimination dès le premier tour, déjà passé — ce pouvoir emprunté ne la donne pas ce tour-ci. Il s’éteint à la nuit suivante.";
     case "chevalier":
       return "S’il est dévoré cette nuit, le premier Loup-Garou à sa gauche sera contaminé par la rouille et mourra au début de la nuit suivante.";
     case "bouc_emissaire":
@@ -775,7 +1106,7 @@ export function borrowedPassiveNote(roleId: string): string {
 export function comedienBorrowNote(state: GameState, cardId: string): string {
   const name = ROLE_MAP[cardId]?.name ?? cardId;
   if (isBorrowedPassiveRole(cardId)) {
-    return `Le Comédien emprunte ${name} : pas d’appel de nuit pour ce rôle, mais son pouvoir vaut jusqu’à la nuit suivante. ${borrowedPassiveNote(cardId)}`;
+    return `Le Comédien emprunte ${name} : pas d’appel de nuit pour ce rôle, mais son pouvoir vaut jusqu’à la nuit suivante. ${borrowedPassiveNote(cardId, state.round)}`;
   }
   if (cardId === "voleur") {
     return "Le Comédien emprunte le Voleur : il est rappelé juste après son choix pour regarder les deux cartes du centre et échanger — ou non — sa carte de Comédien contre l’une d’elles.";
@@ -807,15 +1138,16 @@ export function comedienBorrowNote(state: GameState, cardId: string): string {
 }
 
 /**
- * La note affichée au tour du rôle emprunté, sur le téléphone, la
- * projection et la table : le Comédien est là, seul si le vrai rôle est
+ * La note privée affichée au tour du rôle emprunté, sur le téléphone
+ * du narrateur uniquement (jamais projection ni table) : le Comédien
+ * est là, seul si le vrai rôle est
  * absent ou mort, avec le vrai titulaire — et un seul pouvoir — s'il
  * est en vie.
  */
 export function comedienStepNote(state: GameState, roleId: string): string {
   const name = ROLE_MAP[roleId]?.name ?? roleId;
   if (isBorrowedPassiveRole(roleId)) {
-    return `Le Comédien a emprunté ${name} : ${borrowedPassiveNote(roleId)}`;
+    return `Le Comédien a emprunté ${name} : ${borrowedPassiveNote(roleId, state.round)}`;
   }
   if (roleId === "voleur") {
     return "Le Comédien a emprunté le Voleur : c’est lui qui regarde les deux cartes du centre et décide de l’échange.";
@@ -881,13 +1213,26 @@ export function nightSteps(state: GameState): NightStep[] {
   // donc un seul usage du pouvoir, porté par l'état unique de la nuit.
   const borrowed = state.comedienBorrowedRoleId;
   const wakes = (roleId: string) => hasAliveRole(state, roleId) || hasBorrowedRole(state, roleId);
+  // La Servante Dévouée qui a endossé un rôle de première nuit au vote
+  // voit sa capacité « totalement renouvelée et jouée comme s'il
+  // s'agissait de la première nuit » (livret) : elle est appelée à ce
+  // tour la nuit suivante (Cupidon, Juge Bègue, Enfant Sauvage,
+  // Chien-Loup, Voleur), puis le champ s'efface à l'aube.
+  const renewed = (roleId: string) =>
+    state.renewedFirstNightRoleId === roleId && hasAliveRole(state, roleId);
 
-  if (first && hasAliveRole(state, "voleur")) {
+  if ((first && hasAliveRole(state, "voleur")) || renewed("voleur")) {
     add({ key: "voleur", roleId: "voleur", title: "Le Voleur", call: "Voleur, réveillez-vous. Voulez-vous échanger votre carte contre l’une des deux cartes restantes ?", scene: "night" });
   }
   if (hasAliveRole(state, "comedien") && state.comedienCards.length > 0) {
     add({ key: "comedien", roleId: "comedien", title: "Le Comédien", call: "Comédien, réveillez-vous. Quelle carte du centre jouez-vous cette nuit ?", scene: "night" });
   }
+  // Secret de la carte jouée : les tours personnels du Comédien
+  // (Voleur, Chien-Loup, pouvoir passif) portent un titre et un appel
+  // génériques sur toutes les surfaces — téléphone, projection, table,
+  // annonce live. Le texte du narrateur interdit de nommer la carte
+  // jouée à voix haute ; le détail du rôle emprunté ne vit que dans la
+  // note privée du téléphone (comedienStepNote) et au journal.
   // Deux emprunts ne peuvent pas attendre l'appel ordinaire du rôle :
   // le Voleur est appelé avant le Comédien (son échange a donc lieu
   // juste après le choix de la carte), et un rôle sans appel de nuit
@@ -895,19 +1240,18 @@ export function nightSteps(state: GameState): NightStep[] {
   // rappelé tout de suite pour qu'on le lui dise, puis le moteur
   // applique l'effet au moment venu (mort, vote, aube…).
   if (borrowed === "voleur" && hasBorrowedRole(state, "voleur")) {
-    add({ key: "voleur_emprunt", roleId: "voleur", title: "Le Voleur", call: "Comédien, vous avez emprunté le Voleur : regardez les deux cartes du centre. Échangez-vous votre carte de Comédien contre l’une des deux ?", scene: "night" });
+    add({ key: "voleur_emprunt", roleId: "voleur", title: "Le Comédien", call: "Comédien, réveillez-vous, et faites votre choix en silence.", scene: "night" });
   }
   if (borrowed && isBorrowedPassiveRole(borrowed) && hasBorrowedRole(state, borrowed)) {
-    const roleName = ROLE_MAP[borrowed]?.name ?? borrowed;
     add({
       key: "emprunt_passif",
       roleId: borrowed,
-      title: roleName,
-      call: `Comédien, vous avez emprunté ${roleName} : pas d’appel de nuit pour ce rôle, mais son pouvoir vaut jusqu’à la nuit suivante. ${borrowedPassiveNote(borrowed)}`,
+      title: "Le Comédien",
+      call: "Comédien, réveillez-vous. Votre pouvoir vaut jusqu’à la nuit suivante : rendormez-vous.",
       scene: "night",
     });
   }
-  if ((first && hasAliveRole(state, "cupidon")) || hasBorrowedRole(state, "cupidon")) {
+  if ((first && hasAliveRole(state, "cupidon")) || hasBorrowedRole(state, "cupidon") || renewed("cupidon")) {
     add({ key: "cupidon", roleId: "cupidon", title: "Cupidon", call: "Cupidon, réveillez-vous, et désignez les deux amoureux.", scene: "night" });
   }
   if (wakes("voyante")) {
@@ -919,10 +1263,22 @@ export function nightSteps(state: GameState): NightStep[] {
   if (wakes("renard") && !state.renardPowerLost) {
     add({ key: "renard", roleId: "renard", title: "Le Renard", call: "Renard, réveillez-vous. Désignez trois voisins à flairer.", scene: "seer" });
   }
-  if ((first && hasAliveRole(state, "cupidon")) || hasBorrowedRole(state, "cupidon")) {
-    add({ key: "amoureux", roleId: null, title: "Les Amoureux", call: "Amoureux, réveillez-vous, découvrez qui vous aime, puis rendormez-vous.", scene: "night" });
+  if ((first && hasAliveRole(state, "cupidon")) || hasBorrowedRole(state, "cupidon") || renewed("cupidon")) {
+    // Appel cohérent avec le couple réel : tant qu'aucun couple de
+    // deux vivants n'est lié (Cupidon pas encore passé, lien sauté,
+    // ancien couple mort), on n'appelle personne — l'appel normal
+    // revient dès que le nouveau couple est lié, avant cette étape.
+    add({
+      key: "amoureux",
+      roleId: null,
+      title: "Les Amoureux",
+      call: livingLovers(state)
+        ? "Amoureux, réveillez-vous, découvrez qui vous aime, puis rendormez-vous."
+        : "Aucun couple d’amoureux en vie : n’appelle personne, passe au tour suivant.",
+      scene: "night",
+    });
   }
-  if ((first && hasAliveRole(state, "juge_begue")) || hasBorrowedRole(state, "juge_begue")) {
+  if ((first && hasAliveRole(state, "juge_begue")) || hasBorrowedRole(state, "juge_begue") || renewed("juge_begue")) {
     add({ key: "juge_begue", roleId: "juge_begue", title: "Le Juge Bègue", call: "Juge Bègue, réveillez-vous, et montrez-moi votre signe secret.", scene: "night" });
   }
   // Les Deux Sœurs et les Trois Frères se réveillent chaque nuit
@@ -933,7 +1289,7 @@ export function nightSteps(state: GameState): NightStep[] {
   if (wakes("trois_freres")) {
     add({ key: "trois_freres", roleId: "trois_freres", title: "Les Trois Frères", call: "Trois Frères, réveillez-vous : reconnaissez-vous les uns les autres.", scene: "night" });
   }
-  if ((first && hasAliveRole(state, "enfant_sauvage")) || hasBorrowedRole(state, "enfant_sauvage")) {
+  if ((first && hasAliveRole(state, "enfant_sauvage")) || hasBorrowedRole(state, "enfant_sauvage") || renewed("enfant_sauvage")) {
     add({ key: "enfant_sauvage", roleId: "enfant_sauvage", title: "L’Enfant Sauvage", call: "Enfant Sauvage, réveillez-vous, et désignez votre modèle.", scene: "night" });
   }
   // Le Montreur d'Ours ne se réveille pas la nuit : son ours grogne au
@@ -949,7 +1305,7 @@ export function nightSteps(state: GameState): NightStep[] {
   if (wakes("salvateur")) {
     add({ key: "salvateur", roleId: "salvateur", title: "Le Salvateur", call: "Salvateur, réveillez-vous. Qui protégez-vous cette nuit ?", scene: "night" });
   }
-  if (first && hasAliveRole(state, "chien_loup")) {
+  if ((first && hasAliveRole(state, "chien_loup")) || renewed("chien_loup")) {
     // La page « LES TOURS DE JEU » ne donne pas d'appel séparé au
     // Chien-Loup : elle précise seulement qu'il rejoint la meute « s'il a
     // choisi d'être un Loup-Garou ». Son choix a donc lieu juste avant
@@ -960,7 +1316,7 @@ export function nightSteps(state: GameState): NightStep[] {
   // avant la meute : le choix est personnel, il ne se partage pas avec
   // le vrai Chien-Loup (chacun choisit pour lui-même).
   if (hasBorrowedRole(state, "chien_loup")) {
-    add({ key: "chien_loup_emprunt", roleId: "chien_loup", title: "Le Chien-Loup", call: "Comédien, vous avez emprunté le Chien-Loup : pouce levé, vous devenez Loup-Garou pour de bon ; pouce baissé, vous restez Comédien, fidèle au village.", scene: "night" });
+    add({ key: "chien_loup_emprunt", roleId: "chien_loup", title: "Le Comédien", call: "Comédien, réveillez-vous, et montrez-moi votre choix en silence.", scene: "night" });
   }
   if (
     state.players.some((p) => p.alive && isWolfRole(p.roleId)) ||
@@ -981,7 +1337,7 @@ export function nightSteps(state: GameState): NightStep[] {
     add({ key: "sorciere", roleId: "sorciere", title: "La Sorcière", call: "Sorcière, réveillez-vous. Voici la victime des loups… Que font vos potions ?", scene: "witch" });
   }
   if (wakes("gitane")) {
-    add({ key: "gitane", roleId: "gitane", title: "La Gitane", call: "Gitane, réveillez-vous. Qui deviendra Spirite au matin ?", scene: "night" });
+    add({ key: "gitane", roleId: "gitane", title: "La Gitane", call: "Gitane, réveillez-vous. Quelle carte choisissez-vous, et qui deviendra Spirite ?", scene: "night" });
   }
   if (wakes("joueur_de_flute")) {
     add({ key: "flute", roleId: "joueur_de_flute", title: "Le Joueur de Flûte", call: "Joueur de Flûte, réveillez-vous. Qui charme votre mélodie, cette nuit ?", scene: "night" });
@@ -1003,6 +1359,10 @@ export function nightSteps(state: GameState): NightStep[] {
  * baisse plus en cours de nuit. La navigation, elle, continue de suivre
  * la liste vivante `nightSteps`.
  */
+/** Les tours personnels du Comédien : titre/appel génériques partout,
+ *  la carte empruntée ne se nomme ni à voix haute ni à l'écran public. */
+export const BORROWED_STEP_KEYS = new Set(["voleur_emprunt", "emprunt_passif", "chien_loup_emprunt"]);
+
 export function nightStepPlanOf(state: GameState): GameState["nightStepPlan"] {
   return nightSteps(state).map((s) => ({ key: s.key, title: s.title }));
 }
@@ -1034,8 +1394,12 @@ export function vanishedNightStep(
   // La clé jouée est encore dans la liste, ailleurs : ce n'est pas une
   // disparition (correction manuelle qui a inséré une étape avant).
   if (steps.some((s) => s.key === state.nightStepKey)) return null;
-  const title =
-    state.nightStepPlan.find((e) => e.key === state.nightStepKey)?.title ?? "Tour terminé";
+  // Un plan figé par une ancienne version peut encore porter le nom de
+  // la carte empruntée : on le généricise à l'affichage, sans toucher
+  // à l'état enregistré.
+  const title = BORROWED_STEP_KEYS.has(state.nightStepKey)
+    ? "Le Comédien"
+    : (state.nightStepPlan.find((e) => e.key === state.nightStepKey)?.title ?? "Tour terminé");
   return { key: state.nightStepKey, title, successorIndex: state.nightStepIndex };
 }
 
@@ -1127,8 +1491,9 @@ export function applyDeaths(
     p.alive = false;
     p.deathCause = ev.cause;
     deaths.push(ev);
-    // En mourant, le Bouc Émissaire désigne qui ne votera pas au prochain
-    // vote : l'écran de vote suivant le demandera au narrateur. Le
+    // En mourant, le Bouc Émissaire désigne qui votera double ou ne
+    // votera pas au prochain vote : l'écran de vote suivant le
+    // demandera au narrateur. Le
     // Comédien qui a emprunté le Bouc Émissaire ou le Chasseur pour
     // cette nuit et le jour qui suit déclenche le même effet en mourant.
     if (playerHasRolePower(state, p, "bouc_emissaire")) boucDied = true;
@@ -1267,7 +1632,7 @@ export function deathSideEffectLines(state: GameState, deaths: DeathEvent[]): st
       return p ? playerHasRolePower(state, p, "bouc_emissaire") : false;
     })
   ) {
-    lines.push("Le Bouc Émissaire est mort : il désigne qui ne votera pas au prochain vote — l’écran de vote le demandera au narrateur.");
+    lines.push("Le Bouc Émissaire est mort : il désigne qui votera double ou ne votera pas au prochain vote — l’écran de vote le demandera au narrateur.");
   }
   return lines;
 }
@@ -1275,21 +1640,26 @@ export function deathSideEffectLines(state: GameState, deaths: DeathEvent[]): st
 /**
  * Would the Witch's life potion actually save this player tonight? A save
  * is pointless — and must not consume the potion — when the player would
- * survive anyway: protected by the Salvateur, infected by the Infect Père
- * des Loups (the wolves' victim only), or the Ancien facing his first bite.
+ * survive anyway: protected by the Salvateur, or infected by the Infect
+ * Père des Loups (the wolves' victim only — the Salvateur does not
+ * protect from infection, booklet « Le Pacte »). The Ancien is NOT a
+ * wasted save: healed by the life potion, he recovers a life (booklet),
+ * so the potion is consumed and his extra life is restored.
  * Returns the reason when the potion is unnecessary, null when it is needed.
  */
 export function witchSaveWastedReason(state: GameState, playerId: string): string | null {
   const night = state.night;
   const p = state.players.find((x) => x.id === playerId);
   if (!p) return null;
-  if (night.guardTargetId === p.id) return "protégée par le Salvateur";
-  if (p.id === night.wolfVictimId && night.infect && !state.infectUsed) {
+  if (
+    p.id === night.wolfVictimId &&
+    night.infect &&
+    !state.infectUsed &&
+    !(playerHasRolePower(state, p, "ancien") && !state.ancienSurvived)
+  ) {
     return "infectée par l’Infect Père des Loups — elle survit et devient Loup-Garou";
   }
-  if (playerHasRolePower(state, p, "ancien") && !state.ancienSurvived) {
-    return "l’Ancien survit à sa première morsure";
-  }
+  if (night.guardTargetId === p.id) return "protégée par le Salvateur";
   return null;
 }
 
@@ -1321,10 +1691,10 @@ export function witchPoisonWastedReason(state: GameState, playerId: string): str
   // (ni le Salvateur ni la première morsure de l'Ancien ne la
   // retiennent dans resolveNight) : le poison y serait gaspillé,
   // silencieusement ignoré à l'aube sans cette exclusion.
-  if (p.id === night.whiteWolfVictimId && isPackWolf(p.roleId)) {
+  const guarded = night.guardTargetId === p.id;
+  if (p.id === night.whiteWolfVictimId && isPackWolf(p.roleId) && !guarded) {
     return "éliminée par le Loup-Garou Blanc";
   }
-  const guarded = night.guardTargetId === p.id;
   const elderSurvives = playerHasRolePower(state, p, "ancien") && !state.ancienSurvived;
   if (guarded || elderSurvives) return null;
   if (p.id === night.wolfVictimId) {
@@ -1344,9 +1714,13 @@ export function resolveNight(state: GameState): { state: GameState; deaths: Deat
   const guardedId = night.guardTargetId;
   // L'Ancien survit à la première attaque des loups (loups ou Grand Méchant
   // Loup) : l'attaque ne produit aucune mort et le drapeau bascule dès
-  // qu'elle le vise — même si la Sorcière le sauve aussi. Protégé par le
-  // Salvateur, l'attaque ne l'atteint pas et sa survie n'est pas consommée.
-  // La potion de mort de la Sorcière, elle, le tue normalement.
+  // qu'elle le vise. Protégé par le Salvateur, la dévoration ne l'atteint
+  // pas et sa survie n'est pas consommée — mais le Salvateur ne protège
+  // pas de l'infection (livret) : une victime protégée peut quand même
+  // être infectée, sauf l'Ancien à sa première morsure. Soigné par la
+  // potion de vie, l'Ancien « récupère une seule vie » (livret) : la
+  // potion est consommée et sa survie redevient disponible. La potion
+  // de mort de la Sorcière, elle, le tue normalement.
   let ancienSurvived = state.ancienSurvived;
   // La potion de vie peut sauver la victime des loups OU celle du Grand
   // Méchant Loup : witchSavedVictimId désigne laquelle (repli : witchSaved
@@ -1360,19 +1734,35 @@ export function resolveNight(state: GameState): { state: GameState; deaths: Deat
   const victim = night.wolfVictimId ? state.players.find((p) => p.id === night.wolfVictimId) : undefined;
   if (victim && victim.alive) {
     const guarded = guardedId === victim.id;
-    if (!guarded) {
-      const elderSurvives = playerHasRolePower(state, victim, "ancien") && !ancienSurvived;
-      if (elderSurvives) ancienSurvived = true;
-      if (night.infect && !state.infectUsed) {
-        // L'infection ne fonctionne pas sur l'Ancien lors de sa première
-        // morsure : il survit grâce à son propre pouvoir, sans être infecté.
-        if (!elderSurvives) {
-          infectedId = victim.id;
-          infectUsed = true;
+    const elderFirstBite = playerHasRolePower(state, victim, "ancien") && !ancienSurvived;
+    if (night.infect && !state.infectUsed) {
+      // L'infection ne fonctionne pas sur l'Ancien lors de sa première
+      // morsure : il survit grâce à son propre pouvoir, sans être
+      // infecté, et sa survie est consommée. Pour tout autre victime,
+      // l'infection a lieu même protégée par le Salvateur, qui ne
+      // protège que de la dévoration (livret).
+      if (elderFirstBite) {
+        if (savedId === victim.id) {
+          // Soigné la nuit même de sa première morsure, l'Ancien
+          // récupère sa vie au lieu de la consommer.
+          lifePotionUsed = true;
+          ancienSurvived = false;
+        } else {
+          ancienSurvived = true;
         }
-      } else if (savedId === victim.id) {
-        if (!elderSurvives) lifePotionUsed = true;
-      } else if (!elderSurvives) {
+      } else {
+        infectedId = victim.id;
+        infectUsed = true;
+      }
+    } else if (!guarded) {
+      if (savedId === victim.id) {
+        lifePotionUsed = true;
+        // Soigné, l'Ancien récupère une vie : sa survie redevient
+        // disponible pour une prochaine attaque.
+        if (playerHasRolePower(state, victim, "ancien")) ancienSurvived = false;
+      } else if (elderFirstBite) {
+        ancienSurvived = true;
+      } else {
         events.push({ playerId: victim.id, cause: "Dévoré par les Loups-Garous" });
       }
     }
@@ -1380,11 +1770,13 @@ export function resolveNight(state: GameState): { state: GameState; deaths: Deat
   if (night.gmlVictimId) {
     const second = state.players.find((p) => p.id === night.gmlVictimId);
     if (second && second.alive && guardedId !== second.id && !events.some((e) => e.playerId === second.id)) {
-      const elderSurvives = playerHasRolePower(state, second, "ancien") && !ancienSurvived;
-      if (elderSurvives) ancienSurvived = true;
+      const elderFirstBite = playerHasRolePower(state, second, "ancien") && !ancienSurvived;
       if (savedId === second.id) {
-        if (!elderSurvives) lifePotionUsed = true;
-      } else if (!elderSurvives) {
+        lifePotionUsed = true;
+        if (playerHasRolePower(state, second, "ancien")) ancienSurvived = false;
+      } else if (elderFirstBite) {
+        ancienSurvived = true;
+      } else {
         events.push({ playerId: second.id, cause: "Dévoré par le Grand Méchant Loup" });
       }
     }
@@ -1392,8 +1784,16 @@ export function resolveNight(state: GameState): { state: GameState; deaths: Deat
   if (night.whiteWolfVictimId) {
     const target = state.players.find((p) => p.id === night.whiteWolfVictimId);
     // Garde-fou : le Loup-Garou Blanc ne peut éliminer qu'un loup de la
-    // meute — jamais un villageois, jamais lui-même.
-    if (target && target.alive && isPackWolf(target.roleId) && !events.some((e) => e.playerId === target.id)) {
+    // meute — jamais un villageois, jamais lui-même. Le Salvateur
+    // protège des Loups-Garous, le Blanc compris : sa victime protégée
+    // survit à l'élimination solitaire.
+    if (
+      target &&
+      target.alive &&
+      isPackWolf(target.roleId) &&
+      guardedId !== target.id &&
+      !events.some((e) => e.playerId === target.id)
+    ) {
       events.push({ playerId: target.id, cause: "Éliminé par le Loup-Garou Blanc" });
     }
   }
@@ -1405,8 +1805,8 @@ export function resolveNight(state: GameState): { state: GameState; deaths: Deat
     // nuit ne peut pas mourir empoisonnée la même nuit (ordre poison puis
     // vie, ou téléphone et projection modifiant la même nuit en parallèle).
     // Le poison est ignoré et la potion de mort n'est pas consommée. Une
-    // victime dont le sauvetage était inutile (Ancien à sa première morsure,
-    // protégée, infectée) reste empoisonnable : le poison la tue normalement.
+    // victime dont le sauvetage était inutile (protégée, infectée) reste
+    // empoisonnable : le poison la tue normalement.
     const savedByPotion = lifePotionUsed && target !== undefined && target.id === savedId;
     if (target && target.alive && !alreadyDying && !savedByPotion) {
       events.push({ playerId: target.id, cause: "Empoisonné par la Sorcière" });
@@ -1651,6 +2051,38 @@ export function fluteTurnDone(state: GameState): boolean {
 
 const KNOWN_DECOR_IDS = new Set(["day", "night", "wolves", "seer", "witch", "dawn"]);
 
+/**
+ * Le décor que la partie elle-même appelle à cette phase, sans image
+ * épinglée : sert à rendre la projection à son décor quand une image
+ * de galerie orpheline est retirée (bascule vers la table ou le sans
+ * écran), au lieu de laisser le décor épinglé actif en arrière-plan
+ * jusqu'au prochain changement de phase.
+ */
+export function sceneForPhase(state: GameState): Scene {
+  switch (state.phase) {
+    case "night": {
+      const steps = nightSteps(state);
+      const idx = Math.min(state.nightStepIndex, Math.max(0, steps.length - 1));
+      return steps[idx]?.scene ?? "night";
+    }
+    case "dawn":
+    case "hunter_shot":
+      return "dawn";
+    case "day_vote":
+      return "vote";
+    case "game_over":
+      return state.winner === "loups" || state.winner === "loup_blanc"
+        ? "victory_wolves"
+        : "victory_village";
+    case "setup_players":
+    case "setup_roles":
+    case "assign":
+      return "title";
+    default:
+      return "day";
+  }
+}
+
 export function sanitizeGameState(state: GameState): { state: GameState; repairs: string[] } {
   const repairs: string[] = [];
   const note = (text: string) => {
@@ -1701,6 +2133,9 @@ export function sanitizeGameState(state: GameState): { state: GameState; repairs
     note("l’ancien rôle « Garde » de la composition est relu comme Salvateur");
   }
   const cleanCards = (cards: string[], label: string): string[] => {
+    if (cards.includes("garde")) {
+      note("l’ancien rôle « Garde » des cartes du centre est relu comme Salvateur");
+    }
     const cleaned = cards
       .map((c) => (c === "garde" ? "salvateur" : c))
       .filter((c) => {
@@ -1713,8 +2148,20 @@ export function sanitizeGameState(state: GameState): { state: GameState; repairs
   const voleurCards = cleanCards(state.voleurCards, "des cartes du centre du Voleur");
   const comedienCards = cleanCards(state.comedienCards, "des cartes du centre du Comédien");
   const comedienCentreCards = cleanCards(state.comedienCentreCards, "des cartes du centre du Comédien");
+  let renewedFirstNightRoleId = state.renewedFirstNightRoleId ?? null;
+  if (renewedFirstNightRoleId === "garde") {
+    renewedFirstNightRoleId = "salvateur";
+    note("l’ancien rôle « Garde » renouvelé par la Servante est relu comme Salvateur");
+  }
+  if (renewedFirstNightRoleId !== null && !ROLE_MAP[renewedFirstNightRoleId]) {
+    note("le rôle renouvelé de la Servante était inconnu : le renouvellement est effacé");
+    renewedFirstNightRoleId = null;
+  }
   let comedienBorrowedRoleId = state.comedienBorrowedRoleId;
-  if (comedienBorrowedRoleId === "garde") comedienBorrowedRoleId = "salvateur";
+  if (comedienBorrowedRoleId === "garde") {
+    comedienBorrowedRoleId = "salvateur";
+    note("l’ancien rôle « Garde » emprunté par le Comédien est relu comme Salvateur");
+  }
   if (comedienBorrowedRoleId !== null && !ROLE_MAP[comedienBorrowedRoleId]) {
     note("le rôle emprunté par le Comédien était inconnu : l’emprunt est effacé");
     comedienBorrowedRoleId = null;
@@ -1780,7 +2227,9 @@ export function sanitizeGameState(state: GameState): { state: GameState; repairs
   players = players.map((p) => {
     const isMayor = mayorId !== null && p.id === mayorId;
     if (p.isMayor === isMayor) return p;
-    if (p.isMayor && !isMayor && mayorId !== null) {
+    if (p.isMayor && !isMayor) {
+      // Notée même sans Maire désigné (plusieurs couronnes, ou un Maire
+      // mort) : sans note, l'état original non corrigé était renvoyé.
       note(`une couronne en trop a été retirée à ${p.name}`);
     }
     return { ...p, isMayor };
@@ -1808,9 +2257,20 @@ export function sanitizeGameState(state: GameState): { state: GameState; repairs
   // Files d'attente : Chasseurs (morts, c'est normal — seul l'absent
   // sort) et loups contaminés par la rouille (un loup déjà mort a déjà
   // payé : il sort aussi, sinon il « mourrait » une seconde fois).
+  // Un Chasseur en file doit être mort ET détenteur du pouvoir
+  // Chasseur, comme dans l'assainissement après correction manuelle :
+  // un vivant ou un joueur qui n'a plus la carte (réanimé, rôle
+  // corrigé depuis un autre écran) ne tire pas.
   const hunterQueue = pendingHunterQueue(state).filter((id) => {
-    if (playerIds.has(id)) return true;
-    note("un tir de Chasseur en attente pointait sur un joueur absent : il est retiré");
+    const p = byId.get(id);
+    if (p && !p.alive && playerHasRolePower(state, p, "chasseur")) return true;
+    note(
+      !p
+        ? "un tir de Chasseur en attente pointait sur un joueur absent : il est retiré"
+        : p.alive
+          ? `un tir de Chasseur en attente visait ${p.name}, en vie : il est retiré`
+          : `un tir de Chasseur en attente visait ${p.name}, qui n'a plus le pouvoir du Chasseur : il est retiré`,
+    );
     return false;
   });
   const knightQueue = pendingKnightQueue(state).filter((id) => {
@@ -1867,6 +2327,7 @@ export function sanitizeGameState(state: GameState): { state: GameState; repairs
     voteReveal = null;
   }
   let manualImage = state.manualImage;
+  let scene = state.scene;
   if (manualImage !== null) {
     const [kind, key] = manualImage.split(":");
     const known =
@@ -1875,6 +2336,16 @@ export function sanitizeGameState(state: GameState): { state: GameState; repairs
     if (!known) {
       note("l’image épinglée sur la projection était inconnue : elle est retirée");
       manualImage = null;
+    } else if (state.options.displayMode === "table" || state.options.displayMode === "sans_ecran") {
+      // Image épinglée orpheline : la galerie ne s'applique ni sur la
+      // table (le village vivant occupe l'écran) ni sans écran (rien
+      // ne la montre, et l'onglet ne permet même pas de la retirer).
+      // Laissée en place, elle réapparaissait telle quelle — portrait
+      // secret compris — au retour en projection. On la retire et le
+      // décor revient à celui de la phase en cours.
+      note("une image de galerie restait épinglée alors que la partie se joue sans projection classique : elle est retirée");
+      manualImage = null;
+      scene = sceneForPhase(state);
     }
   }
 
@@ -1882,9 +2353,82 @@ export function sanitizeGameState(state: GameState): { state: GameState; repairs
   // pas se jouer — on retombe sur les débats, d'où le narrateur peut
   // toujours continuer (vote, puis nuit).
   let phase = state.phase;
-  if (phase === "hunter_shot" && hunterQueue.length === 0) {
-    note("la partie attendait un tir de Chasseur sans Chasseur en attente : retour aux débats");
-    phase = "day_debate";
+  let winner = state.winner;
+  if (phase === "hunter_shot" && (hunterQueue.length === 0 || !players.some((p) => p.alive))) {
+    if (hunterQueue.length === 0 && players.some((p) => p.alive)) {
+      note("la partie attendait un tir de Chasseur sans Chasseur en attente : retour aux débats");
+      phase = "day_debate";
+    } else {
+      // Ni cible ni vivant : la partie se termine proprement au lieu
+      // de rester bloquée sur un écran de tir sans issue.
+      note("la partie attendait un tir de Chasseur sans cible ni vivant : elle se termine");
+      phase = "game_over";
+      winner = checkWinner({ ...state, players }) ?? "aucun";
+    }
+  }
+
+  // Journal : deux entrées de même identifiant cassent les clés React
+  // et rendent l'édition/suppression par id ambiguës. La première
+  // garde son id, les suivantes en reçoivent un neuf (préfixe « note- »
+  // préservé pour les notes du narrateur).
+  const seenJournalIds = new Set<string>();
+  let journalEntries = state.journal;
+  if (state.journal.some((e) => seenJournalIds.has(e.id) || !seenJournalIds.add(e.id))) {
+    seenJournalIds.clear();
+    journalEntries = state.journal.map((entry) => {
+      if (!seenJournalIds.has(entry.id)) {
+        seenJournalIds.add(entry.id);
+        return entry;
+      }
+      const fresh = uid(isNarratorNote(entry) ? "note" : "j");
+      seenJournalIds.add(fresh);
+      note("une entrée de journal en double a reçu un nouvel identifiant");
+      return { ...entry, id: fresh };
+    });
+  }
+
+  // Quasi-doublons de prénoms hérités (accents, confusables, invisibles) :
+  // signalés une fois, jamais renommés d'office — le narrateur corrige
+  // dans le registre s'il le souhaite. Le signal déjà au journal ne se
+  // répète pas à chaque ouverture.
+  const namesByKey = new Map<string, string[]>();
+  for (const p of players) {
+    const key = playerNameKey(p.name);
+    namesByKey.set(key, [...(namesByKey.get(key) ?? []), p.name]);
+  }
+  for (const names of namesByKey.values()) {
+    if (names.length < 2) continue;
+    const label = names.map((n) => `« ${n} »`).join(", ");
+    const already = state.journal.some(
+      (e) => e.text.includes("se ressemblent trop") && names.every((n) => e.text.includes(n)),
+    );
+    if (!already) {
+      note(
+        `des prénoms se ressemblent trop (${label}) : ils sont laissés tels quels, à corriger dans le registre si besoin`,
+      );
+    }
+  }
+
+  // Appel et plan d'un tour personnel du Comédien relus d'une ancienne
+  // version : la carte empruntée y était nommée. On généricise dès la
+  // relecture, avant tout affichage public.
+  let sceneText = state.sceneText;
+  let nightStepPlan = state.nightStepPlan;
+  if (state.nightStepPlan.some((e) => BORROWED_STEP_KEYS.has(e.key) && e.title !== "Le Comédien")) {
+    nightStepPlan = state.nightStepPlan.map((e) =>
+      BORROWED_STEP_KEYS.has(e.key) ? { ...e, title: "Le Comédien" } : e,
+    );
+    note("le titre d’un tour du Comédien nommait la carte empruntée : il est rendu générique");
+  }
+  if (state.nightStepKey && BORROWED_STEP_KEYS.has(state.nightStepKey)) {
+    const step = nightSteps({ ...state, players, comedienBorrowedRoleId }).find(
+      (st) => st.key === state.nightStepKey,
+    );
+    const generic = step ? step.call : "Comédien, rendormez-vous.";
+    if (sceneText !== generic) {
+      sceneText = generic;
+      note("l’appel projeté d’un tour du Comédien nommait la carte empruntée : il est rendu générique");
+    }
   }
 
   if (repairs.length === 0) return { state, repairs };
@@ -1892,12 +2436,14 @@ export function sanitizeGameState(state: GameState): { state: GameState; repairs
     state: {
       ...state,
       phase,
+      winner,
       players,
       composition,
       voleurCards,
       comedienCards,
       comedienCentreCards,
       comedienBorrowedRoleId,
+      renewedFirstNightRoleId,
       mayorId,
       night,
       charmedIds,
@@ -1916,6 +2462,10 @@ export function sanitizeGameState(state: GameState): { state: GameState; repairs
       tableLayout,
       voteReveal,
       manualImage,
+      scene,
+      journal: journalEntries,
+      sceneText,
+      nightStepPlan,
     },
     repairs,
   };

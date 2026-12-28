@@ -18,7 +18,7 @@ import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { ROLES } from "./game";
 import { matchesSearch } from "./search";
 import { CampTag, OrnamentRule, RolePortrait } from "./icons";
-import { useRouletteEdges } from "./ui";
+import { useRouletteEdges, useRovingTabIndex } from "./ui";
 
 type Block = { say: string } | { note: string };
 
@@ -129,6 +129,7 @@ const SECTIONS: ScriptSection[] = [
     blocks: [
       say("La nuit tombe sur Thiercelieux. Le village s'endort : tout le monde ferme les yeux, baisse la tête, et se tait."),
       note("Attends le silence complet avant le premier appel. Ensuite, suis les passages ci-dessous dans l'ordre d'appel officiel : pour chaque personnage, son texte d'appel, puis son texte de fermeture. Saute simplement les passages des personnages absents de ta partie ou déjà éliminés — l'application te donne les mêmes étapes, dans le même ordre, pendant la partie."),
+      note("Certains tours se sautent même personnage en vie : le Renard qui a perdu son flair, l'Infect Père des Loups qui a déjà infecté, le Grand Méchant Loup dès qu'un Loup-Garou, l'Enfant Sauvage ou le Chien-Loup est éliminé, le Comédien qui n'a plus de carte, les joueurs charmés si le Joueur de Flûte ne se réveille pas ou si aucun charmé n'est en vie, et le Loup-Garou Blanc les nuits impaires. D'autres peuvent réapparaître plus tard, à leur place dans l'ordre : la Servante renouvelée appelée au tour du rôle de première nuit qu'elle a endossé, le Comédien empruntant un rôle de première nuit, et les Amoureux après le Renard si Cupidon a été emprunté ou renouvelé."),
     ],
     passages: [
       P("voleur"),
@@ -162,7 +163,7 @@ const SECTIONS: ScriptSection[] = [
     intro: "Même lecture d'une traite que la première nuit, avec les seuls personnages qui se réveillent encore, toujours dans l'ordre d'appel officiel :",
     blocks: [
       say("La nuit tombe de nouveau sur Thiercelieux. Le village s'endort… tout le monde ferme les yeux."),
-      note("Les tours de la première nuit (Voleur, Cupidon, Amoureux, Juge Bègue, Enfant Sauvage, Chien-Loup) ne se rejouent pas : ils ne sont pas dans les passages ci-dessous. Les Deux Sœurs et les Trois Frères, eux, se réveillent chaque nuit. Le Montreur d'Ours ne se réveille jamais la nuit : son ours grogne au matin. Le Loup-Garou Blanc ne se réveille seul qu'une nuit sur deux : les nuits paires (2, 4, 6…). Saute les passages des personnages absents ou éliminés."),
+      note("Les tours de la première nuit (Voleur, Cupidon, Amoureux, Juge Bègue, Enfant Sauvage, Chien-Loup) ne se rejouent en principe pas : ils ne sont pas dans les passages ci-dessous. Trois exceptions, à leur place dans l'ordre d'appel : la Servante Dévouée qui a endossé un rôle de première nuit au vote est appelée à ce tour la nuit suivante ; le Comédien qui emprunte un rôle de première nuit est rappelé à son appel ; et les Amoureux se reconnaissent après le Renard si Cupidon vient d'être emprunté ou renouvelé. Les Deux Sœurs et les Trois Frères, eux, se réveillent chaque nuit. Le Montreur d'Ours ne se réveille jamais la nuit : son ours grogne au matin. Le Loup-Garou Blanc ne se réveille seul qu'une nuit sur deux : les nuits paires (2, 4, 6…). Saute aussi les tours épuisés : Renard sans flair, Infect déjà utilisé, Grand Méchant Loup après la mort d'un loup, de l'Enfant Sauvage ou du Chien-Loup, Comédien sans carte, charmés seulement si la Flûte se réveille. Saute les passages des personnages absents ou éliminés."),
       note("Si vous jouez sans révéler les cartes des morts, appelle quand même les personnages disparus et laisse un silence, pour ne rien révéler au village. L'application, elle, ne propose que les personnages en vie."),
     ],
     passages: [
@@ -206,8 +207,9 @@ SECTIONS.push(
       say("Vous entendez ? L'ours du Montreur d'Ours grogne : un Loup-Garou se trouve parmi ses voisins !"),
       note("Fais le grognement toi-même, juste après l'annonce des victimes, si un loup vivant est voisin du Montreur d'Ours. Sinon, ne dis rien : le silence aussi est une information."),
       say("[Prénom], tu es le Spirite désigné par la Gitane : pose ta question au premier éliminé, qui ne répondra que par oui ou par non."),
+      note("Le Spirite ne s'annonce que s'il est encore en vie au matin : s'il fait partie des victimes de la nuit, ne dis rien."),
       say("[Prénom], mort de chagrin, rejoint son amoureux dans la tombe. Révèle ta carte."),
-      note("Si le Chasseur est parmi les morts, enchaîne aussitôt avec son tir (chapitre IX). Si le Maire est mort, enchaîne avec sa succession (chapitre IX)."),
+      note("Si le Chasseur est parmi les morts, enchaîne aussitôt avec son tir (chapitre IX). Si le Maire est mort, enchaîne avec sa succession (chapitre IX). Si le Bouc Émissaire est mort cette nuit, sa désignation sera demandée au prochain vote (chapitre IX), pas à l'aube."),
     ],
   },
   {
@@ -229,11 +231,11 @@ SECTIONS.push(
       say("Le Corbeau a désigné [prénom] cette nuit : il part avec deux voix de plus contre lui."),
       note("Cette phrase se dit au moment du vote, si le Corbeau a désigné un joueur encore en vie."),
       say("Le moment du vote est arrivé. Qui vote contre [prénom] ? Levez la main…"),
-      note("Fais voter suspect par suspect et compte les mains dans l'application. La voix du Maire compte double : demande-lui discrètement pour qui il vote, ou laisse sa main levée et ajoute sa voix supplémentaire dans l'application."),
+      note("Fais voter suspect par suspect et compte les mains dans l'application. La voix du Maire compte double : demande-lui discrètement pour qui il vote, ou laisse sa main levée et ajoute sa voix supplémentaire dans l'application. Garde un œil sur le Juge Bègue : c'est pendant ce premier vote qu'il peut faire son signe secret pour exiger un second vote (chapitre IX)."),
       say("Égalité ! Maire, c'est à vous de trancher : qui le village élimine-t-il ?"),
       note("Sauf si le Bouc Émissaire est en jeu : en cas d'égalité, c'est lui qui est éliminé à la place des ex æquo (chapitre IX)."),
       say("Avant de révéler cette carte… la Servante Dévouée veut-elle prendre la place du condamné ?"),
-      note("Laisse un silence. Si elle se manifeste, annonce l'échange sans révéler la carte du mort (voir sa fiche, chapitre XI). Sinon, continue comme si de rien n'était."),
+      note("Laisse un silence. La Servante n'est appelée que si elle peut prendre la place : en vie, pas amoureuse, et pas la condamnée elle-même. Si elle se manifeste, annonce l'échange sans révéler la carte du mort (voir sa fiche, chapitre XI). Sinon, continue comme si de rien n'était."),
       say("Le village a tranché : [prénom], tu es éliminé. Révèle ta carte : c'était [rôle]."),
       note("Si c'est l'Idiot du Village, il est gracié (chapitre IX). Si c'est le Chasseur, il tire aussitôt. Si c'est le Maire, il désigne son successeur. Si c'est l'Ange au premier tour, la partie s'arrête : il a gagné (chapitre X)."),
       say("La nuit va retomber sur Thiercelieux…"),
@@ -250,14 +252,15 @@ SECTIONS.push(
       note("Le tir du Chasseur a lieu immédiatement, que le Chasseur soit mort à l'aube ou au vote."),
       say("Le Maire est mort. Avant de quitter le village, il désigne son successeur : [prénom], tu deviens le nouveau Maire de Thiercelieux."),
       say("[Prénom] retourne sa carte : c'était l'Idiot du Village ! Le village le gracie : il reste parmi nous, mais il ne votera plus."),
-      note("Si l'Idiot gracié était Maire, il perd aussi sa fonction : enchaîne avec la succession."),
+      note("Si l'Idiot gracié était Maire, il perd aussi sa fonction, définitivement et sans succession : le village reste sans Maire."),
       say("Égalité au vote… et le Bouc Émissaire paie pour tout le monde : [prénom], c'est toi qui es éliminé."),
-      say("Bouc Émissaire, en mourant, désigne qui ne pourra pas voter demain."),
-      note("Sa désignation vaut pour le prochain vote seulement ; l'application te la demandera à l'écran de vote."),
-      say("Le Juge Bègue se manifeste : il exige un second vote, immédiatement et sans débattre !"),
-      note("Une seule fois dans la partie, au signe secret convenu la première nuit. On revote tout de suite, sans repasser par les débats."),
+      say("Bouc Émissaire, en mourant, désigne un joueur : au prochain vote, il votera double — ou il ne votera pas du tout. À toi de choisir."),
+      note("Il désigne un seul joueur, et choisit : vote double ou pas de vote au prochain vote seulement — qu'il soit mort au vote ou pendant la nuit, l'application te demandera sa désignation à l'écran de ce prochain vote."),
+      say("Le Juge Bègue se manifeste : il exige un second vote, sans débattre !"),
+      note("Une seule fois dans la partie, au signe secret convenu la première nuit, fait pendant le premier vote. Le second vote vient après le tir du Chasseur et la succession du Maire s'il y en a, sans repasser par les débats."),
+      note("Phrase suivante à dire seulement si vous révélez les rôles à la mort : sans révélation, elle dévoilerait le rôle de l'éliminé — ne dis rien, le téléphone te prévient en secret que les pouvoirs sont perdus."),
       say("L'Ancien est tombé sous les coups du village… Tous les villageois perdent leurs pouvoirs."),
-      note("À dire quand l'Ancien est éliminé par le vote, le poison ou le tir du Chasseur. Les nuits suivantes, les villageois ne se réveillent plus pour leurs pouvoirs."),
+      note("À dire, quand les rôles sont révélés à la mort, quand l'Ancien est éliminé par le vote, le poison ou le tir du Chasseur. Les nuits suivantes, les villageois ne se réveillent plus pour leurs pouvoirs."),
     ],
   },
   {
@@ -301,7 +304,7 @@ const ROLE_SCRIPTS: Record<string, RoleScript> = {
     when: "Chaque nuit, parmi les premiers appelés",
     blocks: [
       say("Comédien, réveillez-vous. Quelle carte du centre jouez-vous cette nuit ?"),
-      note("Montre-lui les trois cartes de pouvoir posées au centre. Il peut en désigner une : il emprunte ce pouvoir jusqu'à la nuit suivante, et la carte jouée est retirée du centre pour les nuits suivantes. Rappelle-le à l'appel du rôle emprunté même si le vrai rôle est absent ou mort — seul, il exerce alors le pouvoir, la carte n'est pas perdue. Si le vrai rôle est en vie, réveille-les ensemble : ils partagent un seul pouvoir, une seule carte sondée pour la Voyante et le Comédien-Voyante, des potions communes pour la Sorcière. Un rôle sans appel de nuit (Chasseur, Ancien, Idiot…) lui donne son pouvoir passif jusqu'à la nuit suivante : dis-le-lui quand il joue la carte, puis applique l'effet au moment venu. Ne nomme jamais la carte jouée à voix haute."),
+      note("Montre-lui les trois cartes de pouvoir posées au centre. Il peut en désigner une : il emprunte ce pouvoir jusqu'à la nuit suivante, et la carte jouée est retirée du centre pour les nuits suivantes. Rappelle-le à l'appel du rôle emprunté même si le vrai rôle est absent ou mort — seul, il exerce alors le pouvoir, la carte n'est pas perdue. Si le vrai rôle est en vie, réveille-les ensemble : ils partagent un seul pouvoir, une seule carte sondée pour la Voyante et le Comédien-Voyante, des potions communes pour la Sorcière. Un rôle sans appel de nuit (Chasseur, Ancien, Idiot…) lui donne son pouvoir passif jusqu'à la nuit suivante : dis-le-lui quand il joue la carte, puis applique l'effet au moment venu. Ne nomme jamais la carte jouée à voix haute : ses tours personnels (Voleur, Chien-Loup ou pouvoir passif empruntés) s'appellent simplement « Comédien, réveillez-vous… », le détail reste dans ta note privée sur le téléphone."),
       say("Comédien, rendormez-vous."),
     ],
   },
@@ -385,7 +388,7 @@ const ROLE_SCRIPTS: Record<string, RoleScript> = {
     when: "Chaque nuit, juste avant les Loups-Garous",
     blocks: [
       say("Salvateur, réveillez-vous. Qui protégez-vous cette nuit ?"),
-      note("Il désigne un joueur — il peut se protéger lui-même, mais jamais le même joueur deux nuits de suite. Le joueur protégé ne peut pas être dévoré cette nuit-là, même si les loups le désignent."),
+      note("Il désigne un joueur — il peut se protéger lui-même, mais jamais le même joueur deux nuits de suite. Le joueur protégé ne peut pas être dévoré cette nuit-là, même si les loups le désignent — mais la protection ne protège ni de l'infection de l'Infect Père des Loups, ni du charme du Joueur de Flûte."),
       say("Salvateur, rendormez-vous."),
       note("Ne dis jamais qui il a protégé, même si la protection a sauvé quelqu'un : le village saura seulement qu'il n'y a pas eu de victime."),
     ],
@@ -429,7 +432,7 @@ const ROLE_SCRIPTS: Record<string, RoleScript> = {
     when: "Chaque nuit, seul, après la meute",
     blocks: [
       say("Grand Méchant Loup, réveillez-vous une seconde fois. Une autre victime ?"),
-      note("Tant qu'aucun Loup-Garou, Enfant Sauvage ou Chien-Loup devenu loup n'a été éliminé, il peut dévorer une deuxième victime, seul. Dès qu'un loup tombe, ce tour disparaît."),
+      note("Tant qu'aucun Loup-Garou, Enfant Sauvage ou Chien-Loup n'a été éliminé, il peut dévorer une deuxième victime, seul. Dès que l'un d'eux tombe, ce tour disparaît."),
       say("Grand Méchant Loup, rendormez-vous."),
     ],
   },
@@ -437,7 +440,7 @@ const ROLE_SCRIPTS: Record<string, RoleScript> = {
     when: "Chaque nuit, après les loups",
     blocks: [
       say("Sorcière, réveillez-vous. Voici la victime des loups… Que font vos potions ?"),
-      note("Montre-lui la ou les victimes de la nuit en silence. Elle peut utiliser sa potion de vie pour sauver une victime, et sa potion de mort pour éliminer un joueur de son choix — chacune une seule fois dans la partie, et les deux peuvent servir la même nuit."),
+      note("Montre-lui la ou les victimes de la nuit en silence. Elle peut utiliser sa potion de vie pour sauver une victime, et sa potion de mort pour éliminer un joueur de son choix — chacune une seule fois dans la partie, et les deux peuvent servir la même nuit. La victime du Loup-Garou Blanc, elle, ne lui est pas montrée et sa potion de vie ne peut pas la sauver."),
       say("Sorcière, rendormez-vous."),
       note("Ne dis jamais qui elle a sauvé ou empoisonné : l'aube le racontera à ta place."),
     ],
@@ -445,8 +448,8 @@ const ROLE_SCRIPTS: Record<string, RoleScript> = {
   gitane: {
     when: "Chaque nuit, après la Sorcière",
     blocks: [
-      say("Gitane, réveillez-vous. Quelle carte choisissez-vous ?"),
-      note("Elle choisit l'une de ses cartes numérotées encore disponibles (1, 2, 3, 4) : la carte choisie est retirée — si elle a pris la 2, il restera 1, 3 et 4 la nuit suivante — puis elle se rendort, et le reste se passe en vrai, autour de la table. Elle peut aussi désigner un Spirite : au matin, tu l'annonceras, et il posera sa question au premier éliminé (chapitre VI)."),
+      say("Gitane, réveillez-vous. Quelle carte choisissez-vous, et qui deviendra Spirite ?"),
+      note("Elle choisit l'une de ses cartes numérotées encore disponibles (1, 2, 3, 4) : la carte choisie est retirée — si elle a pris la 2, il restera 1, 3 et 4 la nuit suivante — et quand les quatre ont été choisies, le jeu se reconstitue pour la nuit suivante. Elle désigne aussi un Spirite : au matin, tu l'annonceras s'il est encore en vie, et il posera sa question au premier éliminé (chapitre VI). Puis elle se rendort, et le reste se passe en vrai, autour de la table."),
       say("Gitane, rendormez-vous."),
     ],
   },
@@ -497,7 +500,7 @@ Object.assign(ROLE_SCRIPTS, {
     blocks: [
       note("L'Ancien n'a aucun appel. Il survit à la première attaque des Loups-Garous : cette nuit-là, annonce à l'aube, sans le nommer :"),
       say("Les loups ont attaqué cette nuit, mais l'Ancien a survécu à leur première morsure."),
-      note("S'il est éliminé par le village — vote, poison ou tir du Chasseur — tous les villageois perdent leurs pouvoirs : annonce-le aussitôt (chapitre IX). Dévoré une seconde fois, il meurt comme tout le monde."),
+      note("S'il est éliminé par le village — vote, poison ou tir du Chasseur — tous les villageois perdent leurs pouvoirs : annonce-le aussitôt seulement si vous révélez les rôles à la mort (chapitre IX) ; sans révélation, ne dis rien, le téléphone te prévient en secret. Dévoré une seconde fois, il meurt comme tout le monde — sauf si la Sorcière le soigne avec sa potion de vie : il récupère alors une vie."),
     ],
   },
   ange: {
@@ -521,7 +524,7 @@ Object.assign(ROLE_SCRIPTS, {
     blocks: [
       note("Le Bouc Émissaire n'a aucun appel de nuit. En cas d'égalité au vote du village, c'est lui qui est éliminé à la place des ex æquo :"),
       say("Égalité au vote… et le Bouc Émissaire paie pour tout le monde : [prénom], c'est toi qui es éliminé."),
-      say("Bouc Émissaire, en mourant, désigne un joueur : demain, il votera double — ou il ne votera pas du tout. À toi de choisir."),
+      say("Bouc Émissaire, en mourant, désigne un joueur : au prochain vote, il votera double — ou il ne votera pas du tout. À toi de choisir."),
       note("Il désigne un seul joueur, et choisit : vote double ou pas de vote au prochain vote seulement. L'application te demandera sa désignation à l'écran de vote suivant."),
     ],
   },
@@ -530,7 +533,7 @@ Object.assign(ROLE_SCRIPTS, {
     blocks: [
       note("L'Idiot du Village n'a aucun appel de nuit. Si le village vote contre lui, il retourne sa carte et il est gracié :"),
       say("[Prénom] retourne sa carte : c'était l'Idiot du Village ! Le village le gracie : il reste parmi nous, mais il ne votera plus."),
-      note("Il continue à débattre, mais sans voter. S'il était Maire, il perd aussi sa fonction : enchaîne avec la succession. Dévoré ou abattu par le Chasseur, il est éliminé normalement."),
+      note("Il continue à débattre, mais sans voter. S'il était Maire, il perd aussi sa fonction, définitivement et sans succession : le village reste sans Maire. Dévoré ou abattu par le Chasseur, il est éliminé normalement."),
     ],
   },
   servante: {
@@ -540,7 +543,7 @@ Object.assign(ROLE_SCRIPTS, {
       say("Avant de révéler cette carte… la Servante Dévouée veut-elle prendre la place du condamné ?"),
       note("Si elle se manifeste — et si elle n'est pas amoureuse — elle perd sa carte, prend celle du mort sans la dévoiler et endosse son rôle en secret. Annonce alors :"),
       say("La Servante Dévouée prend la place du mort : la carte du condamné n'est pas révélée — elle endosse son rôle en secret."),
-      note("Ne révèle ni la carte du mort, ni le nouveau rôle de la Servante."),
+      note("Ne révèle ni la carte du mort, ni le nouveau rôle de la Servante. Sa capacité est totalement renouvelée, comme s'il s'agissait de la première nuit : un rôle de première nuit (Cupidon, Juge Bègue, Enfant Sauvage, Chien-Loup, Voleur) la rappellera à son tour la nuit suivante — l'application l'appellera au bon moment. Si elle était charmée ou Maire, elle ne l'est plus."),
     ],
   },
   sectaire: {
@@ -653,6 +656,9 @@ export function NarratorScriptPage({ onBack, backLabel }: { onBack: () => void; 
   const topRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const { ref: rouletteRef, edges: rouletteEdges } = useRouletteEdges<HTMLDivElement>(openId);
+  // Chapitres : un seul arrêt Tab, flèches pour changer de chapitre.
+  // La recherche du chapitre des rôles garde son arrêt propre.
+  const narratorRovingRef = useRovingTabIndex<HTMLDivElement>(".narrator-card-title");
   // Open at the title, not at whatever scroll position the previous
   // screen (home or mid-game) was left in. The scrolling element is the
   // shell's root container, not the window, so scroll that (and the
@@ -700,6 +706,24 @@ export function NarratorScriptPage({ onBack, backLabel }: { onBack: () => void; 
     e.preventDefault();
     closeChapter(id);
   };
+  // Échap ferme d'abord le chapitre ouvert, quel que soit le focus
+  // dans la roulette, avant de quitter la page. Dans un champ de
+  // saisie, Échap garde son sens local (effacer la recherche).
+  useEffect(() => {
+    if (!openId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("input, textarea, select, [contenteditable]")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeChapter(openId);
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+    // closeChapter lit rouletteRef, stable.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openId]);
   // Rotation / redimensionnement : le chapitre ouvert reste le chapitre
   // ouvert, recentré dans la nouvelle largeur (comme les Règles et les
   // Personnages) — à scrollLeft inchangé, le snap sauterait sur un
@@ -833,7 +857,10 @@ export function NarratorScriptPage({ onBack, backLabel }: { onBack: () => void; 
 
         <div className="relative -mx-4 mt-6">
           <div
-            ref={rouletteRef}
+            ref={(el) => {
+              rouletteRef.current = el;
+              narratorRovingRef(el);
+            }}
             role="group"
             aria-label="Chapitres du texte du narrateur, à faire défiler horizontalement"
             className="games-roulette narrator-roulette flex snap-x snap-mandatory items-start gap-3 overflow-x-auto pb-2"

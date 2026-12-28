@@ -35,14 +35,19 @@ ou fenêtres du même navigateur sur le même appareil — un téléphone narrat
 et un ordinateur de projection séparés ne se synchronisent pas dans cette
 version statique. Les modes un seul appareil et sans écran fonctionnent aussi.
 
-Cette copie est une photo du jeu au **18 décembre 2026** : elle ne se met pas
-à jour toute seule quand l'application d'origine évolue.
+Cette copie est une photo du jeu au **28 décembre 2026** (version Muse du
+passage d'amélioration n°64, 27 décembre au soir) : elle ne se met pas à jour
+toute seule quand l'application d'origine évolue. Aucune partie enregistrée
+dans l'application d'origine n'est incluse dans ce dépôt.
 
 ## Structure
 
-- `client/src/` — interface React/TypeScript (narrateur, projection, table)
+- `client/src/` — interface React/TypeScript (narrateur, projection, table),
+  assets sources sous `client/src/assets/` (décors, portraits et vignettes,
+  sons, modèles 3D, polices) et `icon.webp` à la racine
 - `server/src/` — actions serveur (parties, synchronisation des écrans)
 - `drizzle/` — schéma de base de données (SQLite)
+- `index.html`, `app.js`, `app.css`, `assets-*.js` — version statique jouable
 
 ## État du code
 

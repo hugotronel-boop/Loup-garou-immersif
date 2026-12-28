@@ -4,7 +4,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { Camp } from "./game";
-import { roleArt } from "./roleArt";
+import { roleArt, roleArtSrcSet, roleArtThumb } from "./roleArt";
 
 /**
  * Une image peinte du livre de contes, qui ne montre jamais ni icône
@@ -20,12 +20,19 @@ import { roleArt } from "./roleArt";
  */
 export function SafeImage({
   src,
+  srcSet,
+  sizes,
   alt,
   className = "",
   loading,
   fetchPriority,
 }: {
   src: string;
+  /** Variantes responsives optionnelles (décors plein cadre) : le
+   *  navigateur choisit selon sizes et la densité de l'écran, src
+   *  restant le repli pleine taille. L'échec se comporte comme avant. */
+  srcSet?: string;
+  sizes?: string;
   alt: string;
   className?: string;
   loading?: "lazy" | "eager";
@@ -46,6 +53,8 @@ export function SafeImage({
       ref={imgRef}
       draggable={false}
       src={src}
+      srcSet={srcSet}
+      sizes={sizes}
       alt={alt}
       loading={loading}
       fetchPriority={fetchPriority}
@@ -339,6 +348,14 @@ const CAMP_FRAME: Record<Camp, string> = {
  * (camp-coloured frame, aged-gold inner line). Falls back to the engraved
  * medallion when a role has no portrait. `size`: thumb (picker chips),
  * md (lists), lg (character sheets), xl (projection reveals).
+ *
+ * La variante chargée suit la taille d'affichage, jamais plus : thumb
+ * (40 px) et md (56 px) prennent la vignette 192 px — encore plus de
+ * trois fois leur taille, nette même sur écran dense, pour ~12 Ko au
+ * lieu de ~71 Ko par portrait (la liste de composition en affiche 31) ;
+ * lg (112–128 px) propose 192/512 en srcSet et le navigateur choisit
+ * selon la densité ; xl (176 px, 240 sur TV — les révélations en
+ * grand) garde la pleine taille seule.
  */
 export function RolePortrait({
   roleId,
@@ -353,7 +370,8 @@ export function RolePortrait({
   dimmed?: boolean;
   className?: string;
 }) {
-  const art = roleArt(roleId);
+  const full = roleArt(roleId);
+  const art = size === "thumb" || size === "md" ? (roleArtThumb(roleId) ?? full) : full;
   const dims =
     size === "thumb"
       ? "h-10 w-10 rounded-[10px]"
@@ -378,7 +396,14 @@ export function RolePortrait({
       <span aria-hidden className="absolute inset-0 flex items-center justify-center">
         <RoleMedallion roleId={roleId} camp={camp} size={size === "thumb" ? "sm" : "lg"} dimmed={dimmed} />
       </span>
-      <SafeImage src={art} alt="" className="relative h-full w-full object-cover" loading="lazy" />
+      <SafeImage
+        src={art}
+        srcSet={size === "lg" ? roleArtSrcSet(roleId) : undefined}
+        sizes={size === "lg" ? "(min-width: 640px) 128px, 112px" : undefined}
+        alt=""
+        className="relative h-full w-full object-cover"
+        loading="lazy"
+      />
     </span>
   );
 }

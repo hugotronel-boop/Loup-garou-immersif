@@ -69,6 +69,7 @@
 // la partie ne dépend jamais du réseau ni des fichiers 3D.
 
 import * as THREE from "three";
+import { negativeCacheExpired } from "./saveQueue";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { clone as cloneSkinned } from "three/addons/utils/SkeletonUtils.js";
 import {
@@ -78,6 +79,8 @@ segmentClear,
 type VillageObstacle,
 } from "./villagePath";
 import type { ChatContext, PeerSnapshot } from "./villageSocial";
+import { disposeOwnedObject } from "./dispose3d";
+import { mergeStaticMeshes } from "./mergeStatic";
 import barbarianUrl from "./assets/models/barbarian.glb";
 import knightUrl from "./assets/models/knight.glb";
 import mageUrl from "./assets/models/mage.glb";
@@ -299,15 +302,31 @@ interface LoadedModel {
 }
 
 const modelCache = new Map<string, Promise<LoadedModel | null>>();
+/** Échecs de chargement et leur date : un échec transitoire ne rend
+ *  pas le modèle définitivement absent — passé ~30 s, le prochain
+ *  usage retente ; avant, le négatif est réutilisé (pas de tempête
+ *  de refetch, pas de boucle de reprise autonome). */
+const modelFailedAt = new Map<string, number>();
 const gltfLoader = new GLTFLoader();
 
 function loadModel(url: string): Promise<LoadedModel | null> {
   let pending = modelCache.get(url);
+  if (pending) {
+    const failedAt = modelFailedAt.get(url);
+    if (negativeCacheExpired(failedAt, Date.now())) {
+      modelCache.delete(url);
+      modelFailedAt.delete(url);
+      pending = undefined;
+    }
+  }
   if (!pending) {
     pending = gltfLoader
       .loadAsync(url)
       .then((gltf) => ({ scene: gltf.scene, animations: gltf.animations }))
-      .catch(() => null);
+      .catch(() => {
+        modelFailedAt.set(url, Date.now());
+        return null;
+      });
     modelCache.set(url, pending);
   }
   return pending;
@@ -328,6 +347,21 @@ interface Rig {
   walk: THREE.AnimationAction | null;
   feet: THREE.Object3D[];
   ready: boolean;
+  /** Géométries du modèle GLTF cloné, partagées avec le cache et les
+   *  autres clones : jamais disposées avec le rig. */
+  sharedGeometries: Set<THREE.BufferGeometry>;
+  /** Rig retiré avant la fin du chargement : le modèle tardif ne doit
+   *  pas s'ajouter à un groupe détaché. */
+  disposed: boolean;
+}
+
+/** Libère ce qu'un rig possède en propre (figurine, matériaux clonés,
+ *  pièces du loup accrochées aux os) sans toucher aux géométries du
+ *  modèle partagé. */
+function disposeRig(rig: Rig): void {
+  rig.disposed = true;
+  rig.mixer?.stopAllAction();
+  disposeOwnedObject(rig.group, rig.sharedGeometries, new Set());
 }
 
 function placeholderMaterial(
@@ -353,7 +387,8 @@ function wolfFurColor(kind: WolfKind | null, index: number): THREE.Color {
 /** Figurine d'attente, le temps que le modèle arrive. Le
     loup-garou y est déjà bipède, au pelage et à la taille de son
     rôle : on reconnaît qui sort avant même le chargement. */
-function buildPlaceholder(
+// Exporté pour les mesures de fluidité (comptage des maillages).
+export function buildPlaceholder(
   wolf: boolean,
   index: number,
   tex: CharacterTextures,
@@ -411,6 +446,7 @@ function buildPlaceholder(
     add(new THREE.SphereGeometry(0.19, 14, 11), skin, 0, 1.08, 0);
     add(new THREE.ConeGeometry(0.21, 0.34, 12), cloak, 0, 1.3, -0.02);
   }
+  mergeCharacterParts(group);
   return group;
 }
 
@@ -472,7 +508,8 @@ interface WerewolfMaterials {
   cloth: THREE.MeshStandardMaterial;
 }
 
-function werewolfMaterials(kind: WolfKind | null, index: number): WerewolfMaterials {
+// Exporté pour les mesures de fluidité (comptage des maillages).
+export function werewolfMaterials(kind: WolfKind | null, index: number): WerewolfMaterials {
   const spec = wolfSpec(kind);
   const tex = makeFurTexture();
   const furMat = (color: THREE.ColorRepresentation) =>
@@ -536,6 +573,26 @@ function attachToBone(
   bone.add(object);
 }
 
+/** Fusionne les pièces statiques d'un groupe de personnage
+    (habillage du loup accroché à un os, fantôme, figurine
+    d'attente) par matériau, comme le décor des maisons
+    (mergeStatic.ts) : mêmes triangles, mêmes matériaux, mêmes
+    positions — seul le nombre d'appels de dessin chute (l'habillage
+    d'un loup-garou comptait 76 maillages, le fantôme 16). Le
+    frustum culling reste coupé comme sur les pièces d'origine (le
+    groupe suit un os ou flotte, la caméra voit tout le village) et
+    l'ordre de rendu est reposé sur les maillages fusionnés
+    (fantôme translucide). */
+function mergeCharacterParts(group: THREE.Group, renderOrder = 0): void {
+  mergeStaticMeshes(group);
+  group.traverse((obj) => {
+    if (obj instanceof THREE.Mesh) {
+      obj.frustumCulled = false;
+      obj.renderOrder = renderOrder;
+    }
+  });
+}
+
 type PartAdder = (
   geo: THREE.BufferGeometry,
   mat: THREE.Material,
@@ -569,7 +626,8 @@ function partAdder(parent: THREE.Group): PartAdder {
 /** Tête de loup, crinière, griffes et queue du loup-garou, aux
     mesures du modèle KayKit (tête d'origine retirée : l'os
     « head » est à y ≈ 1,24, le devant du personnage vers +Z). */
-function dressWerewolf(
+// Exporté pour les mesures de fluidité (comptage des maillages).
+export function dressWerewolf(
   root: THREE.Group,
   kind: WolfKind | null,
   _index: number,
@@ -665,6 +723,7 @@ function dressWerewolf(
     rx: -0.45,
     sz: 0.6,
   });
+  mergeCharacterParts(head);
   attachToBone(root, "head", head, [0, 1.241, 0]);
 
   /* ---- crinière, poitrail et dos, accrochés au torse ---- */
@@ -707,6 +766,7 @@ function dressWerewolf(
       { rx: -0.85, sz: 0.55 },
     );
   }
+  mergeCharacterParts(chest);
   attachToBone(root, "chest", chest, [0, 0.972, 0]);
 
   /* ---- pagne déchiré et queue, accrochés au bassin ---- */
@@ -742,6 +802,7 @@ function dressWerewolf(
   });
   tail.scale.set(1, spec.tail, spec.tail);
   hips.add(tail);
+  mergeCharacterParts(hips);
   attachToBone(root, "hips", hips, [0, 0.406, 0]);
 
   /* ---- pattes avant : touffes aux épaules et griffes aux mains ---- */
@@ -759,6 +820,7 @@ function dressWerewolf(
       rz: sx * 0.35,
       sz: 0.6,
     });
+    mergeCharacterParts(shoulder);
     attachToBone(root, `upperarm${side}`, shoulder, [sx * 0.42, 1.16, 0]);
 
     const paw = new THREE.Group();
@@ -778,6 +840,7 @@ function dressWerewolf(
         { rz: sx * 1.85 },
       );
     }
+    mergeCharacterParts(paw);
     attachToBone(root, `hand${side}`, paw, [sx * 0.9, 1.106, 0]);
 
     /* ---- griffes aux pieds, touffe au mollet ---- */
@@ -793,6 +856,7 @@ function dressWerewolf(
         { rx: 1.85 },
       );
     }
+    mergeCharacterParts(foot);
     attachToBone(root, `foot${side}`, foot, [sx * 0.17, 0.07, 0.22]);
 
     const calf = new THREE.Group();
@@ -801,6 +865,7 @@ function dressWerewolf(
       rx: Math.PI - 0.5,
       sz: 0.6,
     });
+    mergeCharacterParts(calf);
     attachToBone(root, `lowerleg${side}`, calf, [sx * 0.17, 0.3, -0.1]);
   }
 }
@@ -823,14 +888,29 @@ function buildRig(
   const group = new THREE.Group();
   const placeholder = buildPlaceholder(wolf, index, tex, wolfKind);
   group.add(placeholder);
-  const rig: Rig = { group, placeholder, mixer: null, idle: null, walk: null, feet: [], ready: false };
+  const rig: Rig = {
+    group,
+    placeholder,
+    mixer: null,
+    idle: null,
+    walk: null,
+    feet: [],
+    ready: false,
+    sharedGeometries: new Set(),
+    disposed: false,
+  };
 
   const url = wolf
     ? barbarianUrl
     : (HUMAN_MODEL_URLS[index % HUMAN_MODEL_URLS.length] ?? mageUrl);
   void loadModel(url).then((model) => {
-    if (!model) return; // la figurine reste, la partie continue
+    if (!model || rig.disposed) return; // la figurine reste, la partie continue
     const root = cloneSkinned(model.scene) as THREE.Group;
+    // Géométries du clone = celles du cache, partagées : relevées
+    // avant l'ajout des pièces propres du loup (dressWerewolf).
+    root.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) rig.sharedGeometries.add(obj.geometry);
+    });
     const spec = wolfSpec(wolfKind);
     if (wolf) {
       root.scale.set(
@@ -844,6 +924,10 @@ function buildRig(
 
     const tint = new THREE.Color(pick(TINT_COLORS, index, "#7a4a8c"));
     const mats = wolf ? werewolfMaterials(wolfKind, index) : null;
+    // Un seul clone teinté par matériau d'origine et par rig : les
+    // 7-8 maillages du modèle partagent le même matériau KayKit, le
+    // cloner par maillage ne changeait rien au rendu.
+    const tintedBySource = new Map<string, THREE.MeshStandardMaterial>();
     root.traverse((obj) => {
       if (obj instanceof THREE.Mesh) {
         // Pas d'ombre de la carte d'ombre sur les personnages : ses
@@ -868,13 +952,17 @@ function buildRig(
         }
         const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
         const cloned = materials.map((mat) => {
-          const copy = mat.clone() as THREE.MeshStandardMaterial;
-          copy.roughness = 0.92;
-          copy.metalness = 0;
-          // Voile de couleur sur la texture peinte du modèle :
-          // assez pour distinguer les villageois, sans teinter la
-          // peau jusqu'à l'absurde.
-          copy.color.copy(new THREE.Color("#ffffff").lerp(tint, 0.34));
+          let copy = tintedBySource.get(mat.uuid);
+          if (!copy) {
+            copy = mat.clone() as THREE.MeshStandardMaterial;
+            copy.roughness = 0.92;
+            copy.metalness = 0;
+            // Voile de couleur sur la texture peinte du modèle :
+            // assez pour distinguer les villageois, sans teinter la
+            // peau jusqu'à l'absurde.
+            copy.color.copy(new THREE.Color("#ffffff").lerp(tint, 0.34));
+            tintedBySource.set(mat.uuid, copy);
+          }
           return copy;
         });
         obj.material = Array.isArray(obj.material) ? cloned : (cloned[0] ?? obj.material);
@@ -934,7 +1022,7 @@ function buildLantern(tex: CharacterTextures): {
   };
   add(new THREE.BoxGeometry(0.15, 0.025, 0.15), frame, -0.02);
   add(new THREE.BoxGeometry(0.15, 0.025, 0.15), frame, -0.22);
-  add(new THREE.BoxGeometry(0.12, 0.18, 0.12), paneMat, -0.12);
+  const pane = add(new THREE.BoxGeometry(0.12, 0.18, 0.12), paneMat, -0.12);
   const cap = add(new THREE.ConeGeometry(0.13, 0.09, 4), frame, 0.03);
   cap.rotation.y = Math.PI / 4;
   const handle = add(new THREE.TorusGeometry(0.05, 0.011, 8, 18), frame, 0.1);
@@ -950,6 +1038,9 @@ function buildLantern(tex: CharacterTextures): {
   glow.scale.set(1.15, 1.15, 1);
   glow.position.y = -0.12;
   group.add(glow);
+  // Monture fusionnée en un maillage (vitre exclue, son émission
+  // suit l'éveil) : une lanterne par personnage, le compte compte.
+  mergeStaticMeshes(group, (obj) => obj === pane);
   group.visible = false;
   return { group, paneMat, glowMat };
 }
@@ -967,7 +1058,8 @@ interface GhostRig {
   glowMat: THREE.SpriteMaterial;
 }
 
-function buildGhost(tex: CharacterTextures): GhostRig {
+// Exporté pour les mesures de fluidité (comptage des maillages).
+export function buildGhost(tex: CharacterTextures): GhostRig {
   const group = new THREE.Group();
   const floatGroup = new THREE.Group();
   group.add(floatGroup);
@@ -987,6 +1079,13 @@ function buildGhost(tex: CharacterTextures): GhostRig {
     transparent: true,
     opacity: 0.88,
     depthWrite: false,
+  });
+  const cheekMat = new THREE.MeshStandardMaterial({
+    color: "#a9c2f2",
+    transparent: true,
+    opacity: 0.5,
+    depthWrite: false,
+    roughness: 0.8,
   });
   const add = (
     geo: THREE.BufferGeometry,
@@ -1054,19 +1153,7 @@ function buildGhost(tex: CharacterTextures): GhostRig {
   for (const side of [-1, 1]) {
     const eye = add(new THREE.SphereGeometry(1, 12, 10), eyeMat, side * 0.11, 0.93, 0.245);
     eye.scale.set(0.045, 0.078, 0.03);
-    const cheek = add(
-      new THREE.SphereGeometry(1, 10, 8),
-      new THREE.MeshStandardMaterial({
-        color: "#a9c2f2",
-        transparent: true,
-        opacity: 0.5,
-        depthWrite: false,
-        roughness: 0.8,
-      }),
-      side * 0.19,
-      0.8,
-      0.235,
-    );
+    const cheek = add(new THREE.SphereGeometry(1, 10, 8), cheekMat, side * 0.19, 0.8, 0.235);
     cheek.scale.set(0.055, 0.035, 0.02);
   }
   const mouth = add(new THREE.SphereGeometry(1, 12, 10), eyeMat, 0, 0.76, 0.305);
@@ -1085,6 +1172,10 @@ function buildGhost(tex: CharacterTextures): GhostRig {
   glow.position.set(0, 0.68, -0.06);
   glow.renderOrder = 3;
   floatGroup.add(glow);
+  // Drap, ourlet, bras, yeux, joues et bouche fusionnés par
+  // matériau (16 maillages → 3) ; la lueur (sprite) reste à part,
+  // et l'ordre de rendu des pièces translucides est conservé.
+  mergeCharacterParts(floatGroup, 4);
   return { group, floatGroup, bodyMat, eyeMat, glowMat };
 }
 
@@ -1171,6 +1262,22 @@ export class VillageCharacter {
     this.lantern = buildLantern(tex);
     this.group.add(this.lantern.group);
     this.group.visible = false;
+  }
+
+  /** Joueur disparu de la table : libère rigs, fantôme, lanterne et
+   *  ombre en propre, géométries GLTF partagées préservées. */
+  dispose(): void {
+    const shared = new Set<THREE.BufferGeometry>();
+    for (const rig of [this.human, this.wolf]) {
+      if (!rig) continue;
+      rig.disposed = true;
+      rig.mixer?.stopAllAction();
+      rig.sharedGeometries.forEach((g) => shared.add(g));
+    }
+    disposeOwnedObject(this.group, shared, new Set());
+    this.human = null;
+    this.wolf = null;
+    this.ghost = null;
   }
 
   get position(): THREE.Vector3 {
@@ -2077,6 +2184,7 @@ export class VillageCharacter {
       // carrure, figurine d'attente comprise.
       if (this.wolf && this.wolfKindBuilt !== kind) {
         this.group.remove(this.wolf.group);
+        disposeRig(this.wolf);
         this.wolf = null;
       }
       if (!this.wolf) {

@@ -1,7 +1,7 @@
 // Loup-Garou Immersif — the narrator's phone is the control center; the
 // projection view is the collective screen. Both read the same saved game.
 
-import { memo, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import {
@@ -27,7 +27,7 @@ Vote,
 WifiOff,
 } from "lucide-react";
 import type { GameState } from "./game";
-import { ROLES, aliveCounts, boundGameState, journal, newGameState, nightSteps, sanitizeGameState, vanishedNightStep, voteInstanceKey } from "./game";
+import { ROLES, aliveCounts, boundGameState, journal, newGameState, nightSteps, repairPendingGameState, sanitizeGameState, vanishedNightStep, voteInstanceKey } from "./game";
 import { api, type ApiResponse } from "./api";
 import { spaceTarget } from "./spaceTarget";
 import { AssignRoles, MayorElection, SetupPlayers, SetupRoles } from "./Setup";
@@ -52,17 +52,22 @@ getCollectiveLockGameId,
 getScreenPin,
 pinLockRemainingMs,
 recordPinFailure,
+screenLockStorageAvailable,
 setCollectiveLockGameId,
 setScreenPin,
+subscribeScreenLock,
 } from "./screenLock";
+import { clearPendingSave, loadPendingSaves, persistPendingSave } from "./pendingSave";
 import { useWakeLock } from "./wakeLock";
+import { useDisarmOnHide } from "./lifecycle";
 import { MAX_SAVE_RETRIES, saveRetryDelayMs } from "./saveRetry";
 import { armAdvanceGuard, claimAdvance } from "./tapGuard";
+import { isSaveBarrier, isStaleSaveGeneration, isSupersededSave } from "./saveQueue";
 import { clearHunterDraft, clearVoteDraft } from "./voteDraft";
-import { FullscreenButton, OrientationButton, OrientedPublicScreen, PrimaryButton, useFocusRescue, useLiveAnnouncement, useModalDialog, useProjectionOrientation, useRouletteEdges } from "./ui";
+import { FullscreenButton, OrientationButton, OrientedPublicScreen, PrimaryButton, useFocusRescue, useLiveAnnouncement, useModalDialog, useProjectionOrientation, useRouletteEdges, useRovingTabIndex } from "./ui";
 import { CampTag, OrnamentRule, RoleMedallion, SafeImage } from "./icons";
 import { roleArt } from "./roleArt";
-import villageNight from "./assets/village-night.jpg";
+import { VILLAGE_NIGHT } from "./decorArt";
 
 type View = "home" | "narrator" | "projection" | "collective" | "rules" | "characters" | "script";
 type Tab = "partie" | "joueurs" | "projection" | "sons" | "journal";
@@ -201,13 +206,56 @@ export function App() {
       (view === "script" && scriptReturn === "narrator"),
   );
 
+  // Retour en haut de page sur le téléphone du narrateur : changer
+  // d'onglet (Joueurs → Journal…) ou de phase de partie (Joueurs →
+  // Composition, nuit → aube…) repart du haut, au lieu d'atterrir à
+  // la hauteur de défilement de l'écran précédent. Seulement en vue
+  // narrateur, seulement quand l'onglet effectif ou la phase change
+  // vraiment — jamais sur un re-rendu ou un sondage à phase égale,
+  // jamais en entrant dans la vue (retour du Texte du narrateur,
+  // ouverture d'une partie : on retrouve sa place), et jamais sur la
+  // projection ni la table, qui ne défilent pas. Le conteneur réel
+  // qui défile est la racine de l'espace ([data-generated-space-root],
+  // position fixe + overflow), pas la fenêtre.
+  const narratorScrollRef = useRef<{ view: View; tab: Tab; phase: GameState["phase"] | null; gameId: number | null } | null>(null);
+  const narratorPhase = game?.phase ?? null;
+  const narratorTab: Tab = narratorPhase === "assign" ? "partie" : tab;
+  useLayoutEffect(() => {
+    const prev = narratorScrollRef.current;
+    narratorScrollRef.current = { view, tab: narratorTab, phase: narratorPhase, gameId };
+    if (!prev || view !== "narrator" || prev.view !== "narrator" || prev.gameId !== gameId) return;
+    if (prev.tab === narratorTab && prev.phase === narratorPhase) return;
+    // Changement de phase seul, onglet panneau actif (Joueurs, Journal…) :
+    // le narrateur y lit ou y corrige pendant que la projection avance —
+    // on ne le renvoie pas en haut de page. Le retour en haut vaut pour
+    // le changement d'onglet, et pour la phase dans l'onglet partie.
+    if (prev.tab === narratorTab && narratorTab !== "partie") return;
+    document.querySelector<HTMLElement>("[data-generated-space-root]")?.scrollTo(0, 0);
+    window.scrollTo(0, 0);
+  }, [view, narratorTab, narratorPhase, gameId]);
+
   // Every screen follows the saved state: the projection polls fast, the
   // narrator's phone and the collective screen poll too, so a turn played
   // on one screen appears on the others instead of leaving them stale
   // (a stale screen's save is refused by the server — see enqueueSave).
   const projectionQuery = useQuery({
     queryKey: ["game", gameId],
-    queryFn: () => (gameId ? api.getGame({ id: gameId }) : Promise.resolve({ game: null })),
+    // Sondage révision d'abord : si la révision serveur est celle du
+    // cache (ou derrière lui, sauvegarde locale en vol), l'état
+    // complet n'est pas rechargé. Révision changée, cache absent ou
+    // révision illisible : repli sur getGame complet. Partie
+    // supprimée (exists=false) : { game: null }, les détachements
+    // existants s'appliquent.
+    queryFn: async () => {
+      if (!gameId) return { game: null };
+      const cached = queryClient.getQueryData<{ game: GameState | null }>(["game", gameId]);
+      if (cached?.game) {
+        const { exists, revision } = await api.getGameRevision({ id: gameId });
+        if (!exists) return { game: null };
+        if (revision !== null && revision <= (cached.game.revision ?? 0)) return cached;
+      }
+      return api.getGame({ id: gameId });
+    },
     enabled: gameId !== null && (view === "projection" || view === "narrator" || view === "collective"),
     refetchInterval:
       view === "projection" ? 2000 : view === "narrator" || view === "collective" ? 2500 : false,
@@ -401,6 +449,24 @@ export function App() {
     setCollectiveLockGameId(id);
     setCollectiveLockId(id);
   };
+  // Code / verrou changés depuis un autre onglet du même appareil
+  // (code créé, changé ou réinitialisé, verrou posé ou levé, essais
+  // comptés ailleurs) : cet écran les voit sans rechargement. Le
+  // verrou React est resynchronisé et un compteur force le rendu pour
+  // que l'accueil verrouillé, le voile de secret et la demande
+  // d'écran collectif relisent le code à jour. La vue courante n'est
+  // jamais arrachée : si cet écran est face aux joueurs (collectif),
+  // il le reste — seul le code à taper pour en sortir a pu changer,
+  // et il n'est affiché nulle part ici.
+  const [, setPinEpoch] = useState(0);
+  useEffect(
+    () =>
+      subscribeScreenLock(() => {
+        setCollectiveLockId(getCollectiveLockGameId());
+        setPinEpoch((epoch) => epoch + 1);
+      }),
+    [],
+  );
 
   // Entering the collective screen is remembered on this device: if the
   // app is closed and reopened, it lands on a locked home (resume this
@@ -471,11 +537,22 @@ export function App() {
       if (document.visibilityState === "hidden") setSecretVeil(true);
     };
     const veilOnHide = () => setSecretVeil(true);
+    // Retour système (bouton retour / avant du navigateur, geste
+    // iOS) : la page peut revenir du cache arrière-avant telle
+    // quelle, secret affiché — le voile se repose à la restauration,
+    // même si `pagehide` n'avait pas été livré (navigation privée,
+    // onglet gelé…). Aucun stockage n'est requis : tout est en
+    // mémoire, donc rien ne peut planter ni piéger l'utilisateur.
+    const veilOnRestore = (e: PageTransitionEvent) => {
+      if (e.persisted) setSecretVeil(true);
+    };
     document.addEventListener("visibilitychange", veil);
     window.addEventListener("pagehide", veilOnHide);
+    window.addEventListener("pageshow", veilOnRestore);
     return () => {
       document.removeEventListener("visibilitychange", veil);
       window.removeEventListener("pagehide", veilOnHide);
+      window.removeEventListener("pageshow", veilOnRestore);
     };
   }, [secretVisible]);
 
@@ -614,7 +691,11 @@ export function App() {
       }
       sub={
         pinFlow.stage === "create"
-          ? "Quatre chiffres, connus de toi seul : il faudra les retaper pour quitter l’écran collectif et retrouver tes écrans secrets."
+          ? `Quatre chiffres, connus de toi seul : il faudra les retaper pour quitter l’écran collectif et retrouver tes écrans secrets.${
+              screenLockStorageAvailable()
+                ? ""
+                : " Attention : ce navigateur refuse de conserver le code (navigation privée ?) — il ne vaudra que pour cette session, et fermer l’application lèvera le verrouillage."
+            }`
           : pinFlow.stage === "confirm"
             ? "Retape les mêmes quatre chiffres pour les valider."
             : "Entre ton code pour quitter l’écran collectif et retrouver l’interface du narrateur."
@@ -639,7 +720,19 @@ export function App() {
      sauvegardes d'un même écran sont sérialisées : des touches rapides
      et rapprochées partent dans l'ordre, chacune sur la révision que
      la précédente vient de créer. */
-  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  // File de sauvegardes explicite (coalescence) : voir enqueueSave.
+  const saveQueueRef = useRef<
+    {
+      id: number;
+      next: GameState;
+      generation: number;
+      capturedBase: number;
+      baseMode: "chain" | "exact";
+      barrier: boolean;
+    }[]
+  >([]);
+  const saveRunningRef = useRef(false);
+  const lastEnqueuedRef = useRef(new Map<number, { phase: GameState["phase"]; scene: GameState["scene"] }>());
   const pendingSavesRef = useRef(0);
   const lastRevisionRef = useRef(new Map<number, number>());
   const generationRef = useRef(new Map<number, number>());
@@ -750,7 +843,24 @@ export function App() {
       void queryClient.invalidateQueries({ queryKey: ["games"] });
     };
     window.addEventListener("online", onOnline);
-    return () => window.removeEventListener("online", onOnline);
+    // Retour au premier plan : le minuteur de reprise a pu être gelé
+    // ou bridé pendant l'arrière-plan ; si un état attend toujours sa
+    // confirmation, on le renvoie tout de suite plutôt qu'à la
+    // prochaine échéance bridée. Rien en attente : rien ne part.
+    const onVisible = () => {
+      if (
+        document.visibilityState === "visible" &&
+        unsavedStateRef.current.size > 0 &&
+        pendingSavesRef.current === 0
+      ) {
+        retryUnsavedNow();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
     // retryUnsavedNow ne lit que des refs et des setters stables.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -784,6 +894,12 @@ export function App() {
     const generation = generationRef.current.get(id) ?? 0;
     const capturedBase = next.revision ?? 0;
     unsavedStateRef.current.set(id, next);
+    // L'état en attente survit à un rechargement / une fermeture
+    // d'onglet : il est conservé sur cet appareil jusqu'à la
+    // confirmation serveur, puis renvoyé au redémarrage par ce même
+    // canal (voir pendingSave.ts). Effacé à l'acceptation de cet
+    // état exact, ou au refus qui resynchronise l'écran.
+    persistPendingSave(id, next);
     if (!isRetry) {
       // Action du narrateur : elle remplace la reprise en attente (son
       // propre échec éventuel en reprogrammera une) et repart d'un
@@ -792,14 +908,60 @@ export function App() {
       cancelSaveRetry();
       retryAttemptsRef.current = 0;
     }
+    // Coalescence : en rafale (steppers de composition, sièges,
+    // maison déplacée au clavier ~30/s), un état intermédiaire déjà
+    // dépassé par un état plus récent de la même partie, même
+    // génération, mode chain, n'a pas à partir sur le réseau — le
+    // dernier état contient tout. Barrières, jamais sautées : un
+    // état portant une annonce ou une révélation de vote (les autres
+    // écrans doivent la voir), un changement de phase ou de scène,
+    // et une entrée exact (épinglage galerie, base relue).
+    const previous =
+      lastEnqueuedRef.current.get(id) ??
+      (() => {
+        const cached = queryClient.getQueryData<{ game: GameState | null }>(["game", id])?.game;
+        return cached ? { phase: cached.phase, scene: cached.scene } : null;
+      })();
+    const barrier = isSaveBarrier(next, previous, baseMode);
+    lastEnqueuedRef.current.set(id, { phase: next.phase, scene: next.scene });
     pendingSavesRef.current += 1;
     syncSaveGuard();
-    const run = async () => {
-      try {
+    saveQueueRef.current.push({ id, next, generation, capturedBase, baseMode, barrier });
+    void processSaveQueue();
+  }
+
+  async function processSaveQueue() {
+    if (saveRunningRef.current) return;
+    saveRunningRef.current = true;
+    try {
+      for (;;) {
+        const entry = saveQueueRef.current.shift();
+        if (!entry) break;
+        const { id, next, generation, capturedBase, baseMode } = entry;
+        // État intermédiaire dépassé : sauté sans toucher ni au
+        // pending localStorage ni à unsavedStateRef (ils portent le
+        // dernier état), ni à la reprise. Le dernier état garde
+        // exactement le comportement d'avant en succès, conflit et
+        // échec.
+        const superseded = isSupersededSave(entry, saveQueueRef.current);
+        if (superseded) {
+          pendingSavesRef.current -= 1;
+          syncSaveGuard();
+          continue;
+        }
         // Après un refus, les sauvegardes déjà en file partaient de
-        // l'état périmé : elles sont abandonnées, l'écran a été
-        // resynchronisé et le narrateur refait son action au propre.
-        if ((generationRef.current.get(id) ?? 0) !== generation) return;
+        // l'état périmé : elles sont abandonnées une à une, l'écran a
+        // été resynchronisé et le narrateur refait son action au
+        // propre. Surtout pas un arrêt de la file : l'action refaite
+        // (nouvelle génération) peut déjà attendre derrière les
+        // anciennes, elle doit partir sans qu'une autre action ait à
+        // relancer le traitement.
+        if (isStaleSaveGeneration(generation, generationRef.current.get(id) ?? 0)) {
+          pendingSavesRef.current -= 1;
+          syncSaveGuard();
+          continue;
+        }
+      try {
         const last = lastRevisionRef.current.get(id);
         // Touches rapprochées sur cet écran : l'état local porte encore
         // l'ancienne révision, mais notre propre sauvegarde précédente
@@ -810,6 +972,11 @@ export function App() {
         const result = await api.saveGame({ id, state: next, baseRevision });
         if (result.ok) {
           lastRevisionRef.current.set(id, result.revision);
+          // Confirmé (y compris renvoi idempotent après réponse
+          // perdue) : cet état exact n'a plus à survivre sur
+          // l'appareil. Un état plus récent en attente derrière lui
+          // n'est pas touché.
+          clearPendingSave(id, next);
           // Cet état est confirmé : si aucun état plus récent n'attend
           // derrière, la reprise n'a plus rien à renvoyer.
           if (unsavedStateRef.current.get(id) === next) {
@@ -822,13 +989,25 @@ export function App() {
               setCanRetrySave(false);
             }
           }
-          void queryClient.invalidateQueries({ queryKey: ["game", id] });
+          // Pas d'invalidation de la query : le client a déjà l'état
+          // exact, la recharger re-rendrait tout le village après
+          // chaque action. Si cet état confirmé est le plus récent,
+          // le cache reçoit sa révision serveur : le sondage
+          // « révision d'abord » le reconnaîtra sans getGame complet.
+          if (unsavedStateRef.current.get(id) === undefined) {
+            queryClient.setQueryData(["game", id], {
+              game: { ...next, revision: result.revision },
+            });
+          }
         } else {
           generationRef.current.set(id, generation + 1);
+          lastEnqueuedRef.current.delete(id);
           if (result.game) lastRevisionRef.current.set(id, result.game.revision);
           // Refus de conflit (ou partie supprimée) : ne jamais
-          // réessayer l'état refusé, l'écran se resynchronise.
+          // réessayer l'état refusé, l'écran se resynchronise — ni
+          // le ressusciter au prochain démarrage depuis l'appareil.
           unsavedStateRef.current.delete(id);
+          clearPendingSave(id);
           cancelSaveRetry();
           retryAttemptsRef.current = 0;
           if (gameIdRef.current === id) {
@@ -872,9 +1051,44 @@ export function App() {
         // unsavedStateRef le temps de la reprise, le garde tient.
         syncSaveGuard();
       }
-    };
-    saveChainRef.current = saveChainRef.current.then(run, run);
+      }
+    } finally {
+      saveRunningRef.current = false;
+    }
   }
+
+  // Reprise au démarrage : un état resté en attente de confirmation
+  // sur cet appareil (rechargement, fermeture d'onglet, plantage
+  // pendant l'envoi) est renvoyé par le canal protégé par révision.
+  // Déjà accepté côté serveur (réponse perdue) : reconnu idempotent.
+  // Partie avancée ailleurs entre-temps : refusé, rien n'est écrasé.
+  // Partie supprimée : rien ne ressuscite. Aucun affichage de l'état
+  // repris : l'accueil (verrouillé ou non) reste ce qu'il était.
+  const pendingRestoredRef = useRef(false);
+  useEffect(() => {
+    if (pendingRestoredRef.current) return;
+    pendingRestoredRef.current = true;
+    for (const pending of loadPendingSaves()) {
+      // Un état en attente d'une version antérieure ou abîmé est réparé
+      // avec la même tolérance qu'un état relu ; illisible, il est
+      // abandonné proprement (et retiré du stockage) plutôt que de
+      // bloquer le démarrage ou de boucler en reprises refusées.
+      try {
+        const repaired = repairPendingGameState(pending.state);
+        if (!repaired) {
+          console.warn(`État en attente illisible pour la partie ${pending.id} : abandonné.`);
+          clearPendingSave(pending.id);
+          continue;
+        }
+        enqueueSave(pending.id, repaired, true);
+      } catch (error) {
+        console.warn(`Renvoi de l’état en attente de la partie ${pending.id} impossible : abandonné.`, error);
+        clearPendingSave(pending.id);
+      }
+    }
+    // enqueueSave ne lit que des refs et des setters stables.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Séquence des actions locales et des épinglages galerie : un
   // épinglage relit la partie de façon asynchrone — si une action
@@ -943,7 +1157,8 @@ export function App() {
         return;
       }
       if (!base) return;
-      const next: GameState = { ...sanitizeGameState(base).state, manualImage: patch.manualImage };
+      const next: GameState = { ...sanitizeGameState(base).state };
+      if (patch.manualImage !== undefined) next.manualImage = patch.manualImage;
       if (patch.scene !== undefined) next.scene = patch.scene;
       if (patch.sceneText !== undefined) next.sceneText = patch.sceneText;
       if (patch.announcement !== undefined) next.announcement = patch.announcement;
@@ -976,6 +1191,7 @@ export function App() {
       // seul appareil, l'accueil verrouillé prend le relais.
       if (game) {
         unsavedStateRef.current.delete(gameId);
+        clearPendingSave(gameId);
         cancelSaveRetry();
         retryAttemptsRef.current = 0;
         dirtyRef.current = false;
@@ -1050,6 +1266,11 @@ export function App() {
           cancelSaveRetry();
           retryAttemptsRef.current = 0;
           syncSaveGuard();
+          // Même abandon pour la copie sur l'appareil — sauf si un
+          // envoi est encore en vol (reprise au démarrage) : son
+          // échec éventuel doit pouvoir être repris au prochain
+          // démarrage plutôt que perdu en silence.
+          if (pendingSavesRef.current === 0) clearPendingSave(id);
         }
         setSecretVeil(false);
         setGameId(id);
@@ -1459,7 +1680,7 @@ export function App() {
           <SoundsPanel active={activeTab === "sons"} />
         </div>
         <div className={activeTab === "journal" ? "" : "hidden"}>
-          <JournalPanel key={panelEpoch} game={game} save={save} active={activeTab === "journal"} />
+          <JournalPanel key={`${panelEpoch}:${gameId ?? 0}`} game={game} save={save} active={activeTab === "journal"} />
         </div>
       </main>
       {pinOverlay}
@@ -1598,8 +1819,17 @@ function PinOverlay({
   onCancel: () => void;
 }) {
   const [entry, setEntry] = useState("");
+  const completeTimerRef = useRef<number | null>(null);
+  const cancelComplete = () => {
+    if (completeTimerRef.current !== null) {
+      window.clearTimeout(completeTimerRef.current);
+      completeTimerRef.current = null;
+    }
+  };
   useEffect(() => {
+    cancelComplete();
     setEntry("");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resetKey]);
   const dialogRef = useModalDialog<HTMLDivElement>(onCancel);
   // Attente après codes faux répétés : le pavé se désactive et compte à
@@ -1610,12 +1840,19 @@ function PinOverlay({
     const t = window.setInterval(() => setLockRemaining(pinLockRemainingMs()), 1000);
     return () => window.clearInterval(t);
   }, [lockRemaining > 0]);
-  const completeTimerRef = useRef<number | null>(null);
-  useEffect(
-    () => () => {
-      if (completeTimerRef.current !== null) window.clearTimeout(completeTimerRef.current);
+  useEffect(() => cancelComplete, []);
+  // Arrière-plan pendant la saisie : les chiffres tapés s'effacent et
+  // la validation en attente est annulée — un minuteur de 200 ms gelé
+  // par le système ne doit pas ouvrir les écrans secrets au retour,
+  // face aux joueurs. Au retour, le compte à rebours du verrouillage
+  // est relu (les minuteurs bridés l'ont laissé en retard).
+  useDisarmOnHide(
+    true,
+    () => {
+      cancelComplete();
+      setEntry("");
     },
-    [],
+    () => setLockRemaining(pinLockRemainingMs()),
   );
   const press = (d: string) => {
     // Revérifié à l'instant du toucher : si l'application était en
@@ -1627,8 +1864,16 @@ function PinOverlay({
     const next = entry + d;
     setEntry(next);
     if (next.length === 4) {
+      cancelComplete();
       completeTimerRef.current = window.setTimeout(() => onComplete(next), 200);
     }
+  };
+  // Effacer annule aussi la validation en attente : sans cela, le
+  // minuteur de 200 ms validait le code de 4 chiffres que le narrateur
+  // venait justement de corriger.
+  const erase = () => {
+    cancelComplete();
+    setEntry((prev) => prev.slice(0, -1));
   };
   const digits = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
   // Clavier physique (ordinateur, télécommande) : les chiffres tapent
@@ -1640,7 +1885,7 @@ function PinOverlay({
         press(e.key);
       } else if (e.key === "Backspace") {
         e.preventDefault();
-        setEntry((prev) => prev.slice(0, -1));
+        erase();
       }
     };
     document.addEventListener("keydown", onKey);
@@ -1700,7 +1945,7 @@ function PinOverlay({
           <button
             type="button"
             aria-label="Effacer le dernier chiffre"
-            onClick={() => setEntry((prev) => prev.slice(0, -1))}
+            onClick={erase}
             className="btn-ghost flex items-center justify-center rounded-xl py-3 transition active:scale-95"
           >
             <Delete size={19} aria-hidden />
@@ -1860,19 +2105,40 @@ function Home({
   const [olderGames, setOlderGames] = useState<GameSummary[]>([]);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState("");
+  const [olderExhausted, setOlderExhausted] = useState(false);
   const firstPage = games.data?.games ?? [];
   const totalGames = games.data?.total ?? firstPage.length;
   // Fusion dédupliquée : si une partie a été touchée entre deux pages,
   // elle peut réapparaître — on ne la montre qu'une fois, à sa place la
-  // plus récente.
-  const shownGames = [...firstPage, ...olderGames.filter((g) => !firstPage.some((f) => f.id === g.id))];
+  // plus récente, et jamais deux fois dans les pages anciennes.
+  const shownGames = [
+    ...firstPage,
+    ...olderGames.filter(
+      (g, i) =>
+        !firstPage.some((f) => f.id === g.id) && olderGames.findIndex((o) => o.id === g.id) === i,
+    ),
+  ];
   const loadOlderGames = async () => {
     if (loadingOlder) return;
+    // Curseur plutôt que décalage : la page suivante part de la
+    // dernière partie affichée dans le tri (updatedAt, id). Une
+    // partie touchée entre-temps remonte en première page sans
+    // décaler la fenêtre — aucun doublon, aucun trou dans le registre.
+    const last = shownGames[shownGames.length - 1];
+    if (!last) return;
     setLoadingOlder(true);
     setOlderError("");
     try {
-      const page = await api.listGames({ limit: 50, offset: firstPage.length + olderGames.length });
-      setOlderGames((prev) => [...prev, ...page.games]);
+      const page = await api.listGames({
+        limit: 50,
+        beforeUpdatedAt: last.updatedAt,
+        beforeId: last.id,
+      });
+      if (page.games.length < 50) setOlderExhausted(true);
+      setOlderGames((prev) => {
+        const known = new Set([...firstPage.map((g) => g.id), ...prev.map((g) => g.id)]);
+        return [...prev, ...page.games.filter((g) => !known.has(g.id))];
+      });
     } catch {
       setOlderError("Impossible de charger les parties plus anciennes. Réessaie dans un instant.");
     } finally {
@@ -1916,19 +2182,45 @@ function Home({
     mutationFn: async (id: number) => api.deleteGame({ id }),
     // Les pages anciennes chargées repartent de zéro : après une
     // suppression, leurs décalages ne correspondent plus au registre.
-    onSuccess: () => setOlderGames([]),
+    onSuccess: (_data, id) => {
+      setOlderGames([]);
+      setOlderExhausted(false);
+      // Les brouillons locaux de la partie supprimée (vote, Servante,
+      // Chasseur, état en attente) partent avec elle : rien ne doit
+      // ressusciter ni hériter d'un comptage abandonné.
+      clearVoteDraft(id);
+      clearHunterDraft(id);
+      clearPendingSave(id);
+    },
     onSettled: () => void queryClient.invalidateQueries({ queryKey: ["games"] }),
     onError: () => {},
   });
   const [confirmDelete, setConfirmDelete] = useState<number | null>(null);
+  // Désarmement (délai, Échap, arrière-plan) : si le focus vivait sur
+  // « Supprimer ? », il revient à la corbeille de la même partie.
+  const [restoreDeleteFocusId, setRestoreDeleteFocusId] = useState<number | null>(null);
+  const disarmDelete = () => {
+    if (confirmDelete !== null) {
+      const active = document.activeElement as HTMLElement | null;
+      if (active && active.id === `confirm-delete-${confirmDelete}`) {
+        setRestoreDeleteFocusId(confirmDelete);
+      }
+    }
+    setConfirmDelete(null);
+  };
+  useEffect(() => {
+    if (restoreDeleteFocusId === null || confirmDelete !== null) return;
+    document.getElementById(`delete-game-${restoreDeleteFocusId}`)?.focus({ preventScroll: true });
+    setRestoreDeleteFocusId(null);
+  }, [restoreDeleteFocusId, confirmDelete]);
   // La confirmation de suppression se désarme toute seule après quelques
   // secondes : un bouton « Confirmer » armé oublié à côté de « Reprendre »
   // ne doit pas supprimer une partie en cours sur une touche distraite.
   useEffect(() => {
     if (confirmDelete === null) return;
-    const t = window.setTimeout(() => setConfirmDelete(null), 8000);
+    const t = window.setTimeout(disarmDelete, 8000);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setConfirmDelete(null);
+      if (e.key === "Escape") disarmDelete();
     };
     document.addEventListener("keydown", onKey);
     return () => {
@@ -1936,8 +2228,16 @@ function Home({
       document.removeEventListener("keydown", onKey);
     };
   }, [confirmDelete]);
+  // Passage en arrière-plan : la confirmation se désarme tout de
+  // suite, sans attendre un minuteur que le navigateur a pu geler.
+  useDisarmOnHide(confirmDelete !== null, disarmDelete);
 
   const { ref: rouletteRef, edges: rouletteEdges } = useRouletteEdges<HTMLUListElement>(shownGames.length);
+  // Registre au clavier : un seul arrêt Tab pour toutes les cartes,
+  // flèches pour passer de Projeter / Supprimer / Reprendre à la
+  // carte suivante ; après suppression, le focus se repose sur la
+  // carte qui prend la place (voir useRovingTabIndex).
+  const gamesRovingRef = useRovingTabIndex<HTMLUListElement>("button");
 
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
@@ -1949,7 +2249,9 @@ function Home({
         style={{ background: "radial-gradient(ellipse 90% 75% at 50% 0%, #2b2350 0%, #141126 58%, #080716 100%)" }}
       >
         <SafeImage
-          src={villageNight}
+          src={VILLAGE_NIGHT.src}
+          srcSet={VILLAGE_NIGHT.srcSet}
+          sizes="100vw"
           alt="Le village de Thiercelieux sous la pleine lune"
           fetchPriority="high"
           className="absolute inset-0 h-full w-full object-cover object-[center_30%]"
@@ -2051,7 +2353,10 @@ function Home({
           {shownGames.length > 0 && (
             <div className="relative -mx-4 mt-4">
               <ul
-                ref={rouletteRef}
+                ref={(el) => {
+                  rouletteRef.current = el;
+                  gamesRovingRef(el);
+                }}
                 aria-label="Parties enregistrées, à faire défiler horizontalement"
                 className="games-roulette flex snap-x snap-proximity gap-3 overflow-x-auto px-4 pb-2"
               >
@@ -2083,6 +2388,8 @@ function Home({
                   <button
                     type="button"
                     autoFocus
+                    id={`confirm-delete-${g.id}`}
+                    data-advance-guard=""
                     aria-label={`Confirmer la suppression définitive de ${g.title} — ${detail}`}
                     onClick={() => {
                       // Le bouton de confirmation apparaît à la place de
@@ -2099,6 +2406,7 @@ function Home({
                 ) : (
                   <button
                     type="button"
+                    id={`delete-game-${g.id}`}
                     onClick={() => {
                       armAdvanceGuard();
                       setConfirmDelete(g.id);
@@ -2128,7 +2436,7 @@ function Home({
               />
             </div>
           )}
-          {games.data && shownGames.length < totalGames && (
+          {games.data && shownGames.length < totalGames && !olderExhausted && (
             <div className="mt-4 text-center">
               <button
                 type="button"
@@ -2187,6 +2495,10 @@ function RulesPage({ onBack }: { onBack: () => void }) {
   const openSectionRef = useRef(0);
   openSectionRef.current = openSection;
   const { ref: rulesRouletteRef, edges: rulesEdges } = useRouletteEdges<HTMLDivElement>(null);
+  // Titres des chapitres : un seul arrêt Tab, flèches pour changer
+  // de chapitre (le focus ouvre et centre la case, comme le swipe).
+  // Le texte ouvert garde son propre arrêt pour défiler aux flèches.
+  const rulesRovingRef = useRovingTabIndex<HTMLDivElement>(".rules-card-title");
   // Cible d'un défilement déclenché par un toucher sur un titre : le
   // temps de l'animation, la synchronisation au centre ne doit pas
   // refermer la case demandée avant qu'elle arrive en face.
@@ -2277,7 +2589,10 @@ function RulesPage({ onBack }: { onBack: () => void }) {
 
         <div className="relative -mx-4 mt-6">
           <div
-            ref={rulesRouletteRef}
+            ref={(el) => {
+              rulesRouletteRef.current = el;
+              rulesRovingRef(el);
+            }}
             aria-label="Chapitres des règles, à faire défiler horizontalement"
             onScroll={(e) => {
               if (e.target === e.currentTarget) syncOpenSection();
@@ -2387,7 +2702,7 @@ function RulesPage({ onBack }: { onBack: () => void }) {
                 className={`rules-card-content min-h-0 flex-1 overflow-y-auto overscroll-contain pr-1 ${openSection === 2 ? "" : "hidden"}`}
               >
     <p className="mt-3 text-[15px] leading-relaxed text-[#ddd3b8]">
-                Avant la première nuit, le village élit un Maire au vote à main levée. Sa voix compte <strong className="text-[var(--text)]">double</strong> lors des votes du jour et il tranche en cas d’égalité. S’il meurt, il désigne son successeur avant de quitter le village. L’Idiot du Village gracié perd son droit de vote et, s’il était Maire, sa fonction.
+                Avant la première nuit, le village élit un Maire au vote à main levée. Sa voix compte <strong className="text-[var(--text)]">double</strong> lors des votes du jour et il tranche en cas d’égalité. S’il meurt, il désigne son successeur avant de quitter le village. L’Idiot du Village gracié perd son droit de vote et, s’il était Maire, sa fonction — définitivement, sans succession.
               </p>
               </div>
             </section>
@@ -2596,6 +2911,10 @@ function CharactersPage({ onBack }: { onBack: () => void }) {
   const { ref: rouletteRef, edges: rouletteEdges } = useRouletteEdges<HTMLUListElement>(
     `${camp}:${query}:${ordered.length}`,
   );
+  // Cartes-portraits : un seul arrêt Tab pour les 31 personnages,
+  // flèches pour passer d'une carte à l'autre. Le texte ouvert et
+  // son bouton fermer gardent leurs arrêts propres.
+  const rolesRovingRef = useRovingTabIndex<HTMLUListElement>(".role-card-button");
   // Recherche ou catégorie changée : la roulette repart du premier
   // personnage trouvé, texte refermé, plutôt que de rester garée au
   // milieu d'une liste qui vient de changer.
@@ -2639,6 +2958,25 @@ function CharactersPage({ onBack }: { onBack: () => void }) {
     e.preventDefault();
     closeRole(id);
   };
+  // Échap ferme d'abord la carte ouverte, quel que soit le focus dans
+  // la roulette (filtre, autre carte…), avant de quitter la page.
+  // Dans un champ de saisie, Échap garde son sens local (effacer la
+  // recherche d'abord).
+  useEffect(() => {
+    if (!openId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("input, textarea, select, [contenteditable]")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeRole(openId);
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+    // closeRole lit rouletteRef, stable.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openId]);
   // Rotation / redimensionnement : la carte ouverte reste la carte
   // ouverte, recentrée dans la nouvelle largeur (comme les Règles) —
   // à scrollLeft inchangé, le snap sauterait sur une voisine.
@@ -2734,7 +3072,10 @@ function CharactersPage({ onBack }: { onBack: () => void }) {
         {ordered.length > 0 && (
           <div className="no-print relative -mx-4 mt-4">
             <ul
-              ref={rouletteRef}
+              ref={(el) => {
+                rouletteRef.current = el;
+                rolesRovingRef(el);
+              }}
               aria-label="Personnages, à faire défiler horizontalement"
               className="games-roulette roles-roulette flex snap-x snap-mandatory items-start gap-3 overflow-x-auto pb-2"
             >

@@ -115,6 +115,116 @@ export function projectOutOfObstacles(
     }
     if (!moved) break;
   }
+  const inflated = obstacles.map((o) => ({ x: o.x, z: o.z, r: o.r + clearance }));
+  const isFree = (pt: GroundPoint) =>
+    inflated.every((o) => dist2(pt.x, pt.z, o.x, o.z) >= o.r * o.r);
+  if (isFree(point)) return { x, z };
+
+  // Emprises qui se recouvrent (centre d'un étal, deux cercles d'une
+  // maison, mare) : les passes bornées oscillent d'un cercle à
+  // l'autre, peuvent rendre un point encore dedans, ou sortir loin
+  // sur le côté (centre de maison repoussé au-delà du pignon). Dès
+  // que le point visé est dedans, on cherche donc le point
+  // entièrement libre le plus proche du point visé.
+  // Le plus proche point libre est sur le bord de l'union des
+  // disques gonflés : soit la projection radiale sur un cercle, soit
+  // l'intersection de deux cercles — ces candidats suffisent, plus
+  // une poussée le long de fallbackDir en filet de sécurité. On ne
+  // rend jamais un point dedans.
+  const fl = Math.hypot(fallbackDir.x, fallbackDir.z);
+  const fx = fl > 0.0001 ? fallbackDir.x / fl : 1;
+  const fz = fl > 0.0001 ? fallbackDir.z / fl : 0;
+  // Composante connexe des disques gonflés qui recouvrent le point :
+  // seuls leurs bords peuvent porter le plus proche point libre.
+  const component: typeof inflated = [];
+  const seen = new Set<number>();
+  const queue: number[] = [];
+  inflated.forEach((o, i) => {
+    if (dist2(point.x, point.z, o.x, o.z) < o.r * o.r) {
+      seen.add(i);
+      queue.push(i);
+    }
+  });
+  while (queue.length > 0) {
+    const i = queue.pop() ?? -1;
+    const o = inflated[i];
+    if (!o) continue;
+    component.push(o);
+    inflated.forEach((other, j) => {
+      if (seen.has(j)) return;
+      const rr = o.r + other.r;
+      if (dist2(o.x, o.z, other.x, other.z) < rr * rr) {
+        seen.add(j);
+        queue.push(j);
+      }
+    });
+  }
+  const candidates: GroundPoint[] = [];
+  const pushCandidate = (pt: GroundPoint) => {
+    // Un cheveu dehors, pour que l'arrondi flottant ne remette pas
+    // le candidat juste dedans.
+    const dx = pt.x - point.x;
+    const dz = pt.z - point.z;
+    const d = Math.hypot(dx, dz);
+    const eps = 1e-7 + d * 1e-9;
+    candidates.push(
+      d > 0.0001
+        ? { x: pt.x + (dx / d) * eps, z: pt.z + (dz / d) * eps }
+        : { x: pt.x + fx * eps, z: pt.z + fz * eps },
+    );
+  };
+  for (const o of component) {
+    const dx = point.x - o.x;
+    const dz = point.z - o.z;
+    const d = Math.hypot(dx, dz);
+    if (d > 0.0001) {
+      pushCandidate({ x: o.x + (dx / d) * o.r, z: o.z + (dz / d) * o.r });
+    } else {
+      pushCandidate({ x: o.x + fx * o.r, z: o.z + fz * o.r });
+    }
+    // Point du cercle dans la direction de repli : à distance égale,
+    // on sort du côté d'où vient le personnage.
+    pushCandidate({ x: o.x + fx * o.r, z: o.z + fz * o.r });
+  }
+  for (let i = 0; i < component.length; i++) {
+    for (let j = i + 1; j < component.length; j++) {
+      const a = component[i];
+      const b = component[j];
+      if (!a || !b) continue;
+      const dx = b.x - a.x;
+      const dz = b.z - a.z;
+      const d = Math.hypot(dx, dz);
+      if (d < 0.0001 || d > a.r + b.r || d < Math.abs(a.r - b.r)) continue;
+      const t = (d * d + a.r * a.r - b.r * b.r) / (2 * d);
+      const h = Math.sqrt(Math.max(0, a.r * a.r - t * t));
+      const mx = a.x + (dx / d) * t;
+      const mz = a.z + (dz / d) * t;
+      pushCandidate({ x: mx + (-dz / d) * h, z: mz + (dx / d) * h });
+      pushCandidate({ x: mx - (-dz / d) * h, z: mz - (dx / d) * h });
+    }
+  }
+  let best: GroundPoint | null = null;
+  let bestD2 = Infinity;
+  let bestAlign = -Infinity;
+  for (const cand of candidates) {
+    if (!isFree(cand)) continue;
+    const d2 = dist2(cand.x, cand.z, point.x, point.z);
+    const align = (cand.x - point.x) * fx + (cand.z - point.z) * fz;
+    if (d2 < bestD2 - 1e-12 || (Math.abs(d2 - bestD2) <= 1e-12 && align > bestAlign)) {
+      best = cand;
+      bestD2 = d2;
+      bestAlign = align;
+    }
+  }
+  if (best) return best;
+  if (isFree({ x, z })) return { x, z };
+  // Filet : pousser le long de fallbackDir jusqu'à sortir de tout.
+  const maxR = inflated.reduce((m, o) => Math.max(m, o.r), 0);
+  const step = Math.max(0.01, maxR / 8);
+  for (let k = 1; k <= 4096; k++) {
+    const cand = { x: point.x + fx * step * k, z: point.z + fz * step * k };
+    if (isFree(cand)) return cand;
+  }
   return { x, z };
 }
 

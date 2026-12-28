@@ -13,7 +13,11 @@ borrowedPassiveNote,
 comedienBorrowNote,
 comedienStepNote,
 bearGrowlPlayers,
+canJudgeDemandSecondVote,
 checkWinner,
+cupidonCanLink,
+cupidonLinkState,
+livingLovers,
 deathSideEffectLines,
 elderKilledByVillage,
 enfantBascule,
@@ -22,6 +26,8 @@ fluteCandidates,
 fluteTurnDone,
 foxTrioCentre,
 gitaneCardsOf,
+isMayorSuccessorEligible,
+idiotGraceLabel,
 isWolfRole,
 journal,
 neighbourTrioPartners,
@@ -33,6 +39,7 @@ pendingKnightQueue,
 playerHasRolePower,
 resolveNight,
 restartGameState,
+restoredComedienCards,
 roleOf,
 vanishedNightStep,
 witchPoisonWastedReason,
@@ -41,8 +48,9 @@ ROLE_MAP,
 winnerLabel,
 type NightStep,
 } from "./game";
-import { GhostButton, PlayerChip, PlayerNamesEditor, PlayerPicker, PrimaryButton, StepCard } from "./ui";
+import { GhostButton, PlayerChip, PlayerNamesEditor, PlayerPicker, PrimaryButton, StepCard, useRovingTabIndex } from "./ui";
 import { armAdvanceGuard, claimAdvance } from "./tapGuard";
+import { useDisarmOnHide } from "./lifecycle";
 import {
 clearHunterDraft,
 clearVoteDraft,
@@ -50,8 +58,8 @@ loadHunterDraft,
 loadServanteDraft,
 loadVoteDraft,
 saveHunterDraft,
-saveServanteDraft,
-saveVoteDraft,
+usePersistedServanteDraft,
+useVoteDraftSync,
 voteCountCheck,
 } from "./voteDraft";
 import { RoleMedallion, RolePortrait } from "./icons";
@@ -77,7 +85,11 @@ type Save = (next: GameState) => void;
  */
 export function isRevealAnnouncement(state: GameState): boolean {
   const title = state.announcement?.title;
-  return title === "Le village a tranché" || title === "Le Chasseur a tiré !";
+  return (
+    title === "Le village a tranché" ||
+    title === "Le Chasseur a tiré !" ||
+    title === "Le Chasseur renonce à tirer"
+  );
 }
 
 function keepRevealAnnouncement(state: GameState): GameState["announcement"] {
@@ -275,6 +287,25 @@ export function continueFlow(state: GameState, fallback: "debate" | "night"): Ga
   const winner = checkWinner(state);
   if (winner) return gameOver(state, winner);
   if (state.pendingMayorDeath) return { ...state, phase: "mayor_succession" };
+  // Vote interrompu par une correction manuelle (Maire ou Chasseur
+  // éliminé en plein comptage du second vote, condamné réanimé
+  // pendant le tir ou la succession) : on revient au vote interrompu
+  // au lieu d'enchaîner vers la nuit comme si le vote avait eu lieu.
+  // Un second vote du Juge encore en attente est alors celui qu'on
+  // ouvre — il se consomme ici, comme dans l'enchaînement ordinaire.
+  if (state.chainFrom === "vote_resume") {
+    return {
+      ...state,
+      chainFrom: "vote",
+      secondVotePending: false,
+      phase: "day_vote",
+      scene: "vote",
+      sceneText: state.secondVotePending
+        ? "Le Juge Bègue exige un second vote. Le village revote, sans débattre."
+        : "Le village reprend le vote interrompu. Qui sera condamné ?",
+      announcement: keepRevealAnnouncement(state),
+    };
+  }
   // Le Juge Bègue a exigé un second vote : on revote sans repasser par les débats.
   if (fallback === "night" && state.secondVotePending) {
     return {
@@ -423,11 +454,19 @@ export function dawnFromNight(game: GameState): GameState {
     lines.push("Le modèle de l’Enfant Sauvage est mort cette nuit : l’Enfant Sauvage devient secrètement un Loup-Garou (secret du narrateur).");
   }
   // Le loup emporté par la rouille au début de la nuit est révélé ce matin.
+  // rustDeathIds porte toute la chaîne de la résolution : le loup
+  // contaminé, mais aussi son amoureux mort de chagrin — chacun est
+  // nommé selon sa vraie cause (deathCause dans l'état résolu), pas
+  // tous « victimes de la rouille ».
   const rustDeaths = game.rustDeathIds
     .map((id) => s.players.find((x) => x.id === id))
     .filter((p): p is NonNullable<typeof p> => Boolean(p));
   rustDeaths.forEach((p) => {
-    lines.push(`On a retrouvé ${p.name} sans vie au petit matin — victime de la rouille du Chevalier.`);
+    lines.push(
+      p.deathCause?.includes("rouille")
+        ? `On a retrouvé ${p.name} sans vie au petit matin — victime de la rouille du Chevalier.`
+        : `${p.name} meurt de chagrin.`,
+    );
   });
   resolved.deaths.forEach((d) => {
     const p = s.players.find((x) => x.id === d.playerId);
@@ -444,7 +483,19 @@ export function dawnFromNight(game: GameState): GameState {
   }
   if (game.night.guardTargetId && game.night.guardTargetId === game.night.wolfVictimId) {
     const v = game.players.find((p) => p.id === game.night.wolfVictimId);
-    if (v) lines.push(`Le Salvateur protégeait ${v.name}, la victime des loups.`);
+    if (v && resolved.state.infectUsed && !game.infectUsed) {
+      lines.push(`Le Salvateur protégeait ${v.name}, mais sa protection ne protège pas de l’infection : l’Infect Père des Loups l’a infecté malgré tout.`);
+    } else if (v) {
+      lines.push(`Le Salvateur protégeait ${v.name}, la victime des loups.`);
+    }
+  }
+  if (
+    savedId &&
+    resolved.state.witchLifeUsed &&
+    !game.witchLifeUsed &&
+    game.players.some((p) => p.id === savedId && playerHasRolePower(game, p, "ancien"))
+  ) {
+    lines.push("Soigné par la potion de vie, l’Ancien récupère une vie : il survivra de nouveau à une première attaque des loups.");
   }
   if (game.night.infect && game.night.wolfVictimId) {
     const v = s.players.find((p) => p.id === game.night.wolfVictimId);
@@ -453,7 +504,14 @@ export function dawnFromNight(game: GameState): GameState {
     }
   }
   if (game.night.foxLostPower) lines.push("Le Renard n’a flairé aucun loup : il perd son pouvoir.");
-  if (resolved.state.ancienSurvived && !game.ancienSurvived) {
+  // Survie proclamée seulement si le détenteur du pouvoir Ancien est
+  // vivant dans l'état résolu : empoisonné la même nuit ou mort de
+  // chagrin, la ligne contredirait l'annonce de sa mort. La survie
+  // interne (ancienSurvived consommé) reste inchangée.
+  const ancienHolderAlive = s.players.some(
+    (p) => p.alive && playerHasRolePower(s, p, "ancien"),
+  );
+  if (resolved.state.ancienSurvived && !game.ancienSurvived && ancienHolderAlive) {
     lines.push("L’Ancien a survécu à la première attaque des loups.");
   }
   deathSideEffectLines(s, resolved.deaths).forEach((t) => lines.push(t));
@@ -489,12 +547,20 @@ export function dawnFromNight(game: GameState): GameState {
   // révélés à la mort.
   const rustLines = rustDeaths.map((p) => {
     const role = roleOf(p);
+    if (!p.deathCause?.includes("rouille")) {
+      // L'amoureux du loup contaminé, mort de chagrin en chaîne : même
+      // formulation que les morts en chaîne du vote, rôle révélé
+      // selon l'option comme avant.
+      return s.options.revealRoleOnDeath && role
+        ? `${p.name} meurt de chagrin. C’était : ${role.name}.`
+        : `${p.name} meurt de chagrin.`;
+    }
     return s.options.revealRoleOnDeath && role
       ? `On a retrouvé ${p.name} sans vie — victime de la rouille du Chevalier. C’était : ${role.name}.`
       : `On a retrouvé ${p.name} sans vie — victime de la rouille du Chevalier.`;
   });
   const ancienLines: string[] = [];
-  if (resolved.state.ancienSurvived && !game.ancienSurvived) {
+  if (resolved.state.ancienSurvived && !game.ancienSurvived && ancienHolderAlive) {
     ancienLines.push("L’Ancien a survécu à la première attaque des loups.");
   }
   if (elderKilledByVillage(s, resolved.deaths) && s.options.revealRoleOnDeath) {
@@ -511,7 +577,7 @@ export function dawnFromNight(game: GameState): GameState {
   // Chevalier ; un mort unique révélé → son rôle ; sinon la survie de
   // l'Ancien, puis le grognement de l'Ours quand la nuit n'a tué personne.
   let announcementRoleId: string | null = null;
-  if (rustDeaths.length > 0 && allDeathIds.length === 1) {
+  if (rustDeaths.length > 0 && allDeathIds.length === 1 && rustDeaths[0]?.deathCause?.includes("rouille")) {
     announcementRoleId = "chevalier";
   } else if (allDeathIds.length === 1 && s.options.revealRoleOnDeath) {
     const only = s.players.find((p) => p.id === allDeathIds[0]);
@@ -539,6 +605,9 @@ export function dawnFromNight(game: GameState): GameState {
     // la nuit, seul night.foxLostPower la note, pour que le narrateur
     // puisse encore corriger le trio flairé sans que l'étape disparaisse.
     renardPowerLost: s.renardPowerLost || game.night.foxLostPower,
+    // Le rôle renouvelé de la Servante a eu son tour cette nuit (ou
+    // son titulaire est mort avant) : le renouvellement s'éteint.
+    renewedFirstNightRoleId: null,
     nightfallAllHomePending: false,
     nightStepKey: null,
     voteReveal: null,
@@ -559,7 +628,13 @@ export function dawnFromNight(game: GameState): GameState {
 export function hunterShotState(game: GameState, targetId: string): GameState {
   const hunter = game.players.find((p) => p.id === game.pendingHunterId);
   const target = game.players.find((p) => p.id === targetId);
-  const fallback = game.chainFrom === "vote" ? "night" : "debate";
+  // Garde-fou du moteur, pas seulement des boutons : le Chasseur mort
+  // désigne un joueur en vie, autre que lui-même. Une cible invalide
+  // (déjà morte, lui-même, écran resté sur un ancien état) ne tire
+  // pas et ne consomme pas le tir — l'écran de désignation reste
+  // ouvert jusqu'à un choix valable.
+  if (!hunter || hunter.alive || !target || !target.alive || target.id === hunter.id) return game;
+  const fallback = game.chainFrom === "vote" || game.chainFrom === "vote_resume" ? "night" : "debate";
   // Le Chasseur qui vient de tirer quitte la file ; le suivant (second
   // Chasseur mort dans la même résolution) devient la tête et tirera à
   // son tour via continueFlow. Un Chasseur abattu par ce tir s'ajoute en
@@ -573,6 +648,13 @@ export function hunterShotState(game: GameState, targetId: string): GameState {
   const applied = applyDeaths(base, [{ playerId: targetId, cause: `Abattu par le Chasseur (${hunter?.name ?? ""})` }]);
   let s: GameState = {
     ...applied.state,
+    // La cible du Corbeau abattue par ce tir (ou morte de chagrin en
+    // chaîne) ne part plus avec +2 voix au vote : la désignation
+    // s'efface, comme à l'aube et au vote.
+    crowTargetId:
+      game.crowTargetId && applied.deaths.some((d) => d.playerId === game.crowTargetId)
+        ? null
+        : game.crowTargetId,
     journal: journal(applied.state, `Le Chasseur ${hunter?.name} abat ${target?.name} en mourant.`),
   };
   const basculeTir = enfantBascule(s);
@@ -614,10 +696,62 @@ export function hunterShotState(game: GameState, targetId: string): GameState {
   return continueFlow(s, fallback);
 }
 
+/**
+ * Le Chasseur renonce à tirer. Sa description dit « il PEUT
+ * immédiatement éliminer un joueur » : le tir est facultatif, jamais
+ * forcé — sans ce renoncement, un Chasseur mort la nuit où le dernier
+ * loup tombe, avec un seul villageois encore en vie, devait l'abattre
+ * et la partie finissait sans vainqueur au lieu de la victoire du
+ * village. Le renoncement est explicite (bouton « Ne pas tirer » sur
+ * les trois surfaces), jamais automatique : si le seul survivant est
+ * un loup, le Chasseur doit pouvoir tirer. Ce Chasseur quitte la
+ * file, le renoncement est journalisé sans nommer de cible, puis
+ * l'enchaînement ordinaire reprend — verdict, succession du Maire,
+ * second Chasseur en file, retour aux débats ou à la nuit selon
+ * chainFrom.
+ */
+export function hunterSkipState(game: GameState): GameState {
+  const hunter = game.players.find((p) => p.id === game.pendingHunterId);
+  // Garde-fou du moteur, comme pour le tir : seul le Chasseur mort en
+  // tête de file peut renoncer — un écran resté sur un ancien état ne
+  // consomme le tir de personne d'autre.
+  if (!hunter || hunter.alive) return game;
+  const fallback = game.chainFrom === "vote" || game.chainFrom === "vote_resume" ? "night" : "debate";
+  const remainingHunters = pendingHunterQueue(game).filter((id) => id !== game.pendingHunterId);
+  const s: GameState = {
+    ...game,
+    pendingHunterIds: remainingHunters,
+    pendingHunterId: remainingHunters[0] ?? null,
+    journal: journal(game, `Le Chasseur ${hunter.name} renonce à tirer en mourant.`),
+    // Annonce publique comme celle du tir : sans elle, renoncer depuis
+    // le téléphone pendant que la révélation du vote est affichée
+    // réaffichait la page « Le village a tranché » sur la projection
+    // (keepRevealAnnouncement) et cachait la suite — second Chasseur
+    // en file compris. Elle remplace la révélation et survit à
+    // l'enchaînement comme l'annonce du tir (isRevealAnnouncement),
+    // mais ne sonne pas comme un coup de feu sur la table : le son
+    // hunter-shot ne part que sur le titre exact du tir.
+    announcement: {
+      title: "Le Chasseur renonce à tirer",
+      lines: [`${hunter.name} renonce à tirer.`],
+      roleId: "chasseur",
+    },
+    scene: "dawn",
+  };
+  return continueFlow(s, fallback);
+}
+
 /** The dead Mayor's chosen successor takes office; the flow resumes. */
 export function mayorSuccessionState(game: GameState, id: string): GameState {
-  const fallback = game.chainFrom === "vote" ? "night" : "debate";
+  const fallback = game.chainFrom === "vote" || game.chainFrom === "vote_resume" ? "night" : "debate";
   const p = game.players.find((x) => x.id === id);
+  // Garde-fous du moteur, pas seulement des boutons : pas de
+  // succession tant qu'un Maire vivant est en fonction, et le
+  // successeur doit exister, être en vie et ne pas être l'Idiot
+  // gracié (carte retournée, il ne vote plus). Un choix invalide —
+  // écran resté sur un ancien état — ne change rien.
+  const mayorInOffice = game.players.some((x) => x.alive && x.id === game.mayorId);
+  if (!p || mayorInOffice || !isMayorSuccessorEligible(p)) return game;
   const s: GameState = {
     ...game,
     mayorId: id,
@@ -637,7 +771,10 @@ export function voteEliminationState(
   servanteSwap = false,
 ): GameState {
   const target = game.players.find((p) => p.id === targetId);
-  if (!target) return game;
+  // Garde-fou du moteur : un condamné déjà mort (ou absent) ne peut
+  // pas être éliminé une seconde fois — écran resté sur un ancien
+  // état, double envoi, correction concurrente.
+  if (!target || !target.alive) return game;
 
   // La révélation du vote est une page à part entière (voteReveal),
   // quelle que soit la surface qui a prononcé l'élimination — table,
@@ -652,7 +789,12 @@ export function voteEliminationState(
 
   // L'Idiot du Village, condamné pour la première fois, retourne sa carte
   // et est gracié : pas d'élimination, pas de nouveau vote, la nuit tombe.
+  // Grâce via le pouvoir emprunté du Comédien : la carte empruntée ne
+  // se nomme jamais en public (secret du Comédien) — l'annonce et la
+  // page de révélation disent la grâce sans nommer l'Idiot, avec le
+  // portrait du rôle réel (Comédien) ; le journal privé garde le détail.
   if (playerHasRolePower(game, target, "idiot") && !target.idiotRevealed) {
+    const borrowedIdiot = target.roleId === "comedien";
     let s: GameState = {
       ...game,
       chainFrom: "vote",
@@ -666,28 +808,44 @@ export function voteEliminationState(
         p.id === target.id ? { ...p, idiotRevealed: true, isMayor: false } : p,
       ),
       mayorId: game.mayorId === target.id ? null : game.mayorId,
-      // Gracié mais déchu de sa fonction s'il était Maire : la succession
-      // s'ouvrira (après le second vote du Juge Bègue, s'il a été exigé).
-      pendingMayorDeath: game.pendingMayorDeath || game.mayorId === target.id,
+      // Gracié mais déchu de sa fonction s'il était Maire : le livret
+      // dit qu'il « ne transmet pas sa fonction, ce rôle est
+      // définitivement perdu » — aucune succession ne s'ouvre, le
+      // village reste sans Maire (voix double et égalités comprises).
+      pendingMayorDeath: game.pendingMayorDeath,
       journal: journal(
         game,
-        `${target.name}, l’Idiot du Village, retourne sa carte : il est gracié, mais il perd son droit de vote${game.mayorId === target.id ? " et sa fonction de Maire" : ""}.`,
+        borrowedIdiot
+          ? `${target.name} (Comédien, Idiot du Village emprunté) retourne sa carte : il est gracié, mais il perd son droit de vote${game.mayorId === target.id ? " et sa fonction de Maire, définitivement perdue sans succession" : ""} (secret du narrateur : la carte empruntée n’est pas nommée en public).`
+          : `${target.name}, l’Idiot du Village, retourne sa carte : il est gracié, mais il perd son droit de vote${game.mayorId === target.id ? " et sa fonction de Maire, définitivement perdue sans succession" : ""}.`,
       ),
       announcement: {
         title: "Le village a tranché",
-        lines: [`${target.name} retourne sa carte : c’était l’Idiot du Village ! Il est gracié, mais ne votera plus.`],
-        roleId: "idiot",
+        lines: [
+          borrowedIdiot
+            ? `${target.name} retourne sa carte : il est gracié, mais ne votera plus.`
+            : `${target.name} retourne sa carte : c’était l’Idiot du Village ! Il est gracié, mais ne votera plus.`,
+          ...(game.mayorId === target.id
+            ? ["Il était Maire : sa fonction est définitivement perdue, sans succession."]
+            : []),
+        ],
+        roleId: borrowedIdiot ? "comedien" : "idiot",
       },
       scene: "dawn",
-      sceneText: "L’Idiot du Village est gracié…",
+      sceneText: borrowedIdiot ? "Le condamné est gracié…" : "L’Idiot du Village est gracié…",
     };
     const attach = withVoteReveal({
       playerId: target.id,
       name: target.name,
-      roleId: "idiot",
+      roleId: borrowedIdiot ? "comedien" : "idiot",
       servanteSwap: false,
       title: "Le village a tranché",
-      lines: ["Il retourne sa carte : il est gracié, mais il ne votera plus."],
+      lines: [
+        "Il retourne sa carte : il est gracié, mais il ne votera plus.",
+        ...(game.mayorId === target.id
+          ? ["Il était Maire : sa fonction est définitivement perdue, sans succession."]
+          : []),
+      ],
       round: game.round,
     });
     const winner = checkWinner(s);
@@ -704,9 +862,9 @@ export function voteEliminationState(
         announcement: keepRevealAnnouncement(s),
       });
     }
-    // L'Idiot gracié était Maire : la succession a lieu avant la nuit
-    // (pendingMayorDeath est conservé, continueFlow l'ouvrira — et après un
-    // second vote, elle suivra l'élimination de ce second vote).
+    // Une succession déjà en attente avant ce vote (Maire mort plus tôt
+    // dans la journée) a lieu avant la nuit ; celle de l'Idiot gracié,
+    // elle, n'existe pas : sa fonction est définitivement perdue.
     if (s.pendingMayorDeath) return attach(continueFlow(s, "night"));
     return attach(startNight(s, s.round + 1));
   }
@@ -783,12 +941,49 @@ export function voteEliminationState(
     );
     if (servante && target.roleId) {
       swapApplied = true;
+      // Capacité « totalement renouvelée et jouée comme s'il s'agissait
+      // de la première nuit » (livret) : un rôle de première nuit
+      // (Cupidon, Juge Bègue, Enfant Sauvage, Chien-Loup, Voleur) la
+      // rappellera à son tour la nuit suivante. Si elle était charmée
+      // ou Maire, elle ne l'est plus (livret) : le charme s'efface et
+      // la succession s'ouvrira pour désigner un nouveau Maire.
+      const renewedRoleId = ["cupidon", "juge_begue", "enfant_sauvage", "chien_loup", "voleur"].includes(
+        target.roleId,
+      )
+        ? target.roleId
+        : null;
+      const servanteWasMayor = s.mayorId === servante.id;
       s = {
         ...s,
-        players: s.players.map((p) => (p.id === servante.id ? { ...p, roleId: target.roleId } : p)),
+        players: s.players.map((p) =>
+          p.id === servante.id ? { ...p, roleId: target.roleId, isMayor: false } : p,
+        ),
+        mayorId: servanteWasMayor ? null : s.mayorId,
+        pendingMayorDeath: s.pendingMayorDeath || servanteWasMayor,
+        charmedIds: s.charmedIds.filter((id) => id !== servante.id),
+        renewedFirstNightRoleId: renewedRoleId,
+        // La nouvelle Enfant Sauvage choisira son propre modèle la
+        // nuit suivante : l'ancien modèle ne la fera pas basculer.
+        enfantModeleId: target.roleId === "enfant_sauvage" ? null : s.enfantModeleId,
         // Le Comédien-Servante qui prend la place du mort endosse son
-        // rôle pour de bon : il n'emprunte plus rien.
-        comedienBorrowedRoleId: servante.roleId === "comedien" ? null : s.comedienBorrowedRoleId,
+        // rôle pour de bon : il n'emprunte plus rien. Et la nouvelle
+        // Comédienne (cible Comédien) n'hérite pas de l'emprunt du
+        // mort — sinon un emprunt Chasseur du défunt lui donnerait un
+        // tir en plus du sien. Ses cartes du centre sont restaurées
+        // entières, comme à la première nuit.
+        comedienBorrowedRoleId:
+          servante.roleId === "comedien" || target.roleId === "comedien"
+            ? null
+            : s.comedienBorrowedRoleId,
+        comedienCards:
+          target.roleId === "comedien"
+            ? restoredComedienCards(s.comedienCentreCards, s.comedienCards)
+            : s.comedienCards,
+        comedienPlayedRound: target.roleId === "comedien" ? null : s.comedienPlayedRound,
+        // La nouvelle Gitane repart avec ses quatre cartes numérotées,
+        // capacité totalement renouvelée comme les autres rôles.
+        gitaneCards: target.roleId === "gitane" ? [1, 2, 3, 4] : s.gitaneCards,
+        gitanePlayedRound: target.roleId === "gitane" ? null : s.gitanePlayedRound,
         witchLifeUsed: target.roleId === "sorciere" ? false : s.witchLifeUsed,
         witchDeathUsed: target.roleId === "sorciere" ? false : s.witchDeathUsed,
         infectUsed: target.roleId === "infect_pere_des_loups" ? false : s.infectUsed,
@@ -803,7 +998,7 @@ export function voteEliminationState(
         prevGuardTargetId: roleOf(target)?.id === "salvateur" ? null : s.prevGuardTargetId,
         journal: journal(
           s,
-          `La Servante Dévouée prend la place de ${target.name} : elle devient ${ROLE_MAP[target.roleId]?.name ?? target.roleId} (secret du narrateur, la carte du mort n’est pas révélée).`,
+          `La Servante Dévouée prend la place de ${target.name} : elle devient ${ROLE_MAP[target.roleId]?.name ?? target.roleId}, capacité totalement renouvelée comme s’il s’agissait de la première nuit${renewedRoleId ? " — elle sera appelée à ce tour la nuit suivante" : ""}${servanteWasMayor ? " ; elle perd sa fonction de Maire, la succession s’ouvrira" : ""} (secret du narrateur, la carte du mort n’est pas révélée).`,
         ),
       };
       // Son moment projeté : l'annonce publique dit l'échange, mais ne
@@ -879,7 +1074,7 @@ export function voteEliminationState(
 function RevealAnnouncementBanner({ game, save }: { game: GameState; save: Save }) {
   const announcement = game.announcement;
   if (!announcement) return null;
-  if (announcement.title !== "Le village a tranché" && announcement.title !== "Le Chasseur a tiré !") return null;
+  if (!isRevealAnnouncement(game)) return null;
   return (
     <section aria-label={announcement.title} className="panel texture-grain px-5 py-4">
       <p className="font-sc text-[12px] uppercase text-[var(--accent-hi)]">{announcement.title}</p>
@@ -979,7 +1174,7 @@ export function NightScreen({ game, save }: { game: GameState; save: Save }) {
       </div>
 
       {/* The night thread: numbered seals on a hairline, like chapter marks. */}
-      <div className="relative px-1" role="tablist" aria-label="Étapes de la nuit">
+      <div className="relative px-1" aria-label="Étapes de la nuit">
         <span aria-hidden className="absolute left-3 right-3 top-[15px] h-px bg-[var(--border)]" />
         <div className="relative flex flex-wrap gap-x-1 gap-y-2">
           {seals.map((s, i) => {
@@ -990,8 +1185,7 @@ export function NightScreen({ game, save }: { game: GameState; save: Save }) {
               <button
                 key={s.key}
                 type="button"
-                role="tab"
-                aria-selected={current}
+                aria-current={current ? "step" : undefined}
                 aria-label={`Étape ${i + 1} : ${s.title}${done ? " (fait)" : ""}`}
                 disabled={gone}
                 onClick={() => {
@@ -1216,10 +1410,15 @@ function StepControls({ game, save, step }: { game: GameState; save: Save; step:
       );
     }
     case "cupidon": {
-      const lovers = game.players.filter((p) => p.loverId);
+      const lovers = livingLovers(game) ?? [];
+      // Relier dès qu'aucun couple de deux vivants n'existe (Cupidon
+      // emprunté ou renouvelé, ancien couple mort) et pour la
+      // Servante devenue Cupidon, qui rejoue la première nuit ; un
+      // couple vivant déjà lié verrouille le tour (voir game.ts).
+      const canLink = cupidonCanLink(game);
       return (
         <div className="space-y-3">
-          {lovers.length === 2 ? (
+          {!canLink ? (
             <p>
               Les amoureux sont{" "}
               <strong>{lovers.map((p) => p.name).join(" et ")}</strong> — touche-les pendant l’étape suivante pour
@@ -1231,13 +1430,7 @@ function StepControls({ game, save, step }: { game: GameState; save: Save; step:
               <PlayerPicker game={game} label="Second amoureux" selectedId={null} excludeId={loverA ?? undefined}
                 onPick={(id) => {
                   if (!loverA || !id) return;
-                  save({
-                    ...game,
-                    players: game.players.map((p) =>
-                      p.id === loverA ? { ...p, loverId: id } : p.id === id ? { ...p, loverId: loverA } : p,
-                    ),
-                    journal: journal(game, `Cupidon a lié ${game.players.find((p) => p.id === loverA)?.name} et ${game.players.find((p) => p.id === id)?.name}.`),
-                  });
+                  save(cupidonLinkState(game, loverA, id));
                   setLoverA(null);
                 }}
               />
@@ -1365,7 +1558,7 @@ function StepControls({ game, save, step }: { game: GameState; save: Save; step:
             (mort, vote, aube…), comme pour le vrai rôle.
           </p>
           <p className="rounded-xl border border-[#6d5c2e] bg-black/25 px-3.5 py-2.5 text-sm leading-relaxed text-[#eec27a]">
-            {borrowedPassiveNote(roleId)}
+            {borrowedPassiveNote(roleId, game.round)}
           </p>
           <p className="text-sm text-[var(--dim)]">Rien à enregistrer ici : passe à l’étape suivante.</p>
         </div>
@@ -1386,7 +1579,9 @@ function StepControls({ game, save, step }: { game: GameState; save: Save; step:
       const holders = step.roleId ? aliveRolePowerHolders(game, step.roleId) : [];
       return (
         <div className="space-y-3">
-          <p className="text-[var(--dim)]">Réveillez-les ensemble : ils se reconnaissent. Voici qui ils sont (secret du narrateur) :</p>
+          <p className="text-[var(--dim)]">{step.key === "deux_soeurs"
+              ? "Réveillez-les ensemble : elles se reconnaissent. Voici qui elles sont (secret du narrateur) :"
+              : "Réveillez-les ensemble : ils se reconnaissent. Voici qui ils sont (secret du narrateur) :"}</p>
           <div className="flex flex-wrap gap-2">
             {holders.map((p) => (
               <span key={p.id} className="font-display rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-4 py-2 text-[16px]">{p.name}</span>
@@ -1399,7 +1594,7 @@ function StepControls({ game, save, step }: { game: GameState; save: Save; step:
       return (
         <PlayerPicker
           game={game}
-          label="Qui le Corbeau désigne-t-il ? (il partira avec +2 voix contre lui au vote de demain)"
+          label="Qui le Corbeau désigne-t-il ? (il partira avec +2 voix contre lui au prochain vote)"
           selectedId={game.crowTargetId}
           onPick={(id) => save({ ...game, crowTargetId: id })}
         />
@@ -1624,7 +1819,7 @@ function StepControls({ game, save, step }: { game: GameState; save: Save; step:
             survit et devient secrètement un Simple Loup-Garou.
           </p>
           <p className="font-medium">
-            Victime des loups ce soir : {victim ? victim.name : "— aucune pour l’instant (étape des Loups à venir) —"}
+            Victime des loups ce soir : {victim ? victim.name : "— aucune désignée —"}
           </p>
           {blocked && (
             <p role="alert" className="text-sm text-[#eec27a]">
@@ -2060,8 +2255,10 @@ function StepControls({ game, save, step }: { game: GameState; save: Save; step:
       return (
         <div className="space-y-3">
           <p className="text-[var(--dim)]">
-            {step.key === "amoureux" && "Les amoureux se découvrent du regard. S’ils ne sont pas du même camp, ils ne gagnent qu’à deux, contre tous."}
-            {step.key === "montreur" && "Appelé uniquement la première nuit : retiens sa place autour de la table. Dès l’aube, juste après la révélation des victimes, son ours grognera si un Loup-Garou vivant est l’un de ses voisins — l’application le signale automatiquement à l’aube. Note sa place ci-dessous si besoin."}
+            {step.key === "amoureux" &&
+              (livingLovers(game)
+                ? "Les amoureux se découvrent du regard. S’ils ne sont pas du même camp, ils ne gagnent qu’à deux, contre tous."
+                : "Aucun couple d’amoureux en vie : n’appelle personne, passe à l’étape suivante.")}
           </p>
           <form
             className="flex gap-2"
@@ -2152,16 +2349,18 @@ export function HunterShotScreen({ game, save, gameId }: { game: GameState; save
     // game ne sert qu'à lier le brouillon au Chasseur et au tour courants.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gameId, targetId, game.pendingHunterId, game.round]);
-  if (!hunter) {
-    // État incohérent (Chasseur en attente absent du registre) :
+  const hunterTargets = game.players.filter((p) => p.alive && p.id !== hunter?.id);
+  if (!hunter || hunterTargets.length === 0) {
+    // État incohérent (Chasseur en attente absent du registre) ou tir
+    // sans cible (plus aucun vivant) :
     // l'assainissement à l'ouverture l'évite normalement, mais cet
     // écran ne doit jamais rester sans issue ni faire tirer un absent.
     return (
       <div className="space-y-4">
         <StepCard
           kicker="Dernière volonté"
-          title="Le Chasseur en attente est introuvable"
-          call="La partie attendait un tir de Chasseur, mais ce joueur n’est plus dans le registre. Aucun tir n’est enregistré : la partie continue là où elle en était."
+          title={hunter ? "Le Chasseur n’a plus de cible" : "Le Chasseur en attente est introuvable"}
+          call={hunter ? "Il ne reste aucun joueur en vie à abattre. Aucun tir n’est enregistré : la partie se termine." : "La partie attendait un tir de Chasseur, mais ce joueur n’est plus dans le registre. Aucun tir n’est enregistré : la partie continue là où elle en était."}
         />
         <PrimaryButton
           guarded
@@ -2169,7 +2368,7 @@ export function HunterShotScreen({ game, save, gameId }: { game: GameState; save
             save(
               continueFlow(
                 { ...game, pendingHunterId: null, pendingHunterIds: [] },
-                game.chainFrom === "vote" ? "night" : "debate",
+                game.chainFrom === "vote" || game.chainFrom === "vote_resume" ? "night" : "debate",
               ),
             )
           }
@@ -2185,7 +2384,7 @@ export function HunterShotScreen({ game, save, gameId }: { game: GameState; save
       <StepCard
         kicker="Dernière volonté"
         title={`${hunter?.name ?? "Le Chasseur"} abat sa dernière carte`}
-        call="Le Chasseur, en mourant, désigne un joueur et l’élimine sur-le-champ."
+        call="Le Chasseur, en mourant, peut désigner un joueur et l’éliminer sur-le-champ — ou renoncer à tirer."
       >
         <PlayerPicker game={game} label="Qui le Chasseur emporte-t-il ?" selectedId={targetId} onPick={setTargetId} excludeId={hunter?.id} />
       </StepCard>
@@ -2206,22 +2405,70 @@ export function HunterShotScreen({ game, save, gameId }: { game: GameState; save
       >
         Le Chasseur tire
       </PrimaryButton>
+      {/* Le tir est facultatif (« il peut éliminer ») : renoncement
+          explicite, gardé comme le tir, brouillon de cible effacé
+          comme après un tir — un second Chasseur en file repart sans
+          cible héritée. */}
+      <GhostButton
+        guarded
+        className="w-full"
+        onClick={() => {
+          const next = hunterSkipState(game);
+          setTargetId(null);
+          clearHunterDraft(gameId);
+          save(next);
+        }}
+      >
+        Ne pas tirer
+      </GhostButton>
     </div>
   );
 }
 
 export function MayorSuccessionScreen({ game, save }: { game: GameState; save: Save }) {
+  // L'Idiot gracié ne peut pas succéder (il ne vote plus) : exclu de
+  // la liste, comme sur la projection et la table.
+  const successors = game.players.filter(isMayorSuccessorEligible);
+  if (successors.length === 0) {
+    return (
+      <div className="space-y-4">
+        <RevealAnnouncementBanner game={game} save={save} />
+        <StepCard
+          kicker="Succession"
+          title="Aucun successeur possible"
+          call="Il ne reste aucun joueur pouvant devenir Maire. La partie continue sans Maire."
+        />
+        <PrimaryButton
+          guarded
+          onClick={() =>
+            save(
+              continueFlow(
+                { ...game, pendingMayorDeath: false, mayorId: null },
+                game.chainFrom === "vote" || game.chainFrom === "vote_resume" ? "night" : "debate",
+              ),
+            )
+          }
+        >
+          Continuer la partie
+        </PrimaryButton>
+      </div>
+    );
+  }
   return (
     <div className="space-y-4">
       <RevealAnnouncementBanner game={game} save={save} />
+      {/* Titre neutre : la succession s'ouvre aussi quand la
+          Servante-Maire, vivante, perd sa fonction en prenant la
+          place du condamné — le Maire n'est pas toujours mort. */}
       <StepCard
         kicker="Succession"
-        title="Le Maire est mort"
-        call="Avant de quitter le village, le Maire désigne son successeur. Touche le joueur qu’il a choisi."
+        title="Succession du Maire"
+        call="Le village a besoin d’un nouveau Maire. Touche le joueur désigné pour lui succéder."
       >
         <PlayerPicker
           game={game}
           label="Le nouveau Maire"
+          excludeIds={game.players.filter((p) => p.alive && !isMayorSuccessorEligible(p)).map((p) => p.id)}
           selectedId={null}
           onPick={(id) => {
             if (!id) return;
@@ -2267,6 +2514,11 @@ export function DayDebateScreen({ game, save }: { game: GameState; save: Save })
 }
 
 export function DayVoteScreen({ game, save, gameId }: { game: GameState; save: Save; gameId?: number | null }) {
+  // Lignes du vote au clavier : un seul arrêt Tab pour tous les
+  // contrôles (+ / − / couronne / ×2 / Éliminer de chaque joueur),
+  // flèches / PageUp / PageDown ensuite — jusqu'à 5 arrêts par
+  // joueur avant, soit plus de 200 Tab à 47 joueurs.
+  const voteRovingRef = useRovingTabIndex<HTMLUListElement>("button");
   // Comptage restauré après rechargement, fermeture accidentelle ou
   // aller-retour vers la projection / le texte du narrateur, lié à
   // l'instance exacte de ce vote (voir voteDraft.ts) : une élimination
@@ -2284,10 +2536,30 @@ export function DayVoteScreen({ game, save, gameId }: { game: GameState; save: S
     setConfirmId(id);
     setConfirmFocusId(focusRow ? id : null);
   };
+  // Désarmement (délai, Échap, Annuler) : si le focus vivait sur
+  // « Confirmer » / « Annuler », il revient au bouton « Éliminer » de
+  // la même ligne au lieu de tomber sur le corps de la page. Armée
+  // depuis le gros bouton du bas, la confirmation ne vole pas le
+  // focus de ce bouton en se désarmant.
+  const [restoreFocusId, setRestoreFocusId] = useState<string | null>(null);
   const disarmConfirm = () => {
+    if (confirmId) {
+      const active = document.activeElement as HTMLElement | null;
+      if (
+        active &&
+        (active.id === `confirm-eliminate-${confirmId}` || active.id === `cancel-eliminate-${confirmId}`)
+      ) {
+        setRestoreFocusId(`eliminate-${confirmId}`);
+      }
+    }
     setConfirmId(null);
     setConfirmFocusId(null);
   };
+  useEffect(() => {
+    if (!restoreFocusId || confirmId) return;
+    document.getElementById(restoreFocusId)?.focus({ preventScroll: true });
+    setRestoreFocusId(null);
+  }, [restoreFocusId, confirmId]);
   const [servanteSwap, setServanteSwap] = useState(() => loadServanteDraft(gameId, game, "narrator"));
   // Le joueur pour lequel le Maire a voté : sa propre voix compte double,
   // donc ce joueur reçoit une voix de plus (la main du Maire est déjà
@@ -2301,11 +2573,35 @@ export function DayVoteScreen({ game, save, gameId }: { game: GameState; save: S
   // vote double : sa main est déjà comptée dans les + / −, on ajoute
   // sa seconde voix, comme pour le Maire.
   const [doubleTargetId, setDoubleTargetId] = useState<string | null>(initialDraft.doubleTargetId);
-  useEffect(() => {
-    saveVoteDraft(gameId, game, { votes, mayorTargetId, doubleTargetId, boucSel });
-    // game ne sert qu'à lier le brouillon à l'instance du vote courant.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameId, votes, mayorTargetId, doubleTargetId, boucSel]);
+  // Remises à zéro « Second tour » (voir voteDraft.ts) : le compteur
+  // voyage dans le brouillon pour désarmer la confirmation de
+  // l'autre écran sans désarmer sa Servante.
+  const [voteResetNonce, setVoteResetNonce] = useState(initialDraft.resetNonce);
+  // Brouillon public synchronisé entre onglets du même appareil :
+  // comptage commencé ici retrouvé sur la projection, et inversement,
+  // effacé partout après confirmation/annulation (voir voteDraft.ts).
+  useVoteDraftSync({
+    gameId,
+    game,
+    draft: { votes, mayorTargetId, doubleTargetId, boucSel, mayorId: game.mayorId, doubleVoterId: game.doubleVoteId, resetNonce: voteResetNonce },
+    apply: (draft) => {
+      setVotes(draft.votes);
+      // Couronne / ×2 seulement si le votant est toujours le même.
+      setMayorTargetId(draft.mayorId === game.mayorId ? draft.mayorTargetId : null);
+      setDoubleTargetId(draft.doubleVoterId === game.doubleVoteId ? draft.doubleTargetId : null);
+      setBoucSel(draft.boucSel);
+      setVoteResetNonce(draft.resetNonce);
+    },
+    onCleared: () => {
+      disarmConfirm();
+      setServanteSwap(false);
+    },
+    // « Second tour » touché sur l'autre écran : confirmation
+    // désarmée ici aussi, Servante armée gardée, comme là-bas.
+    onSecondTourReset: () => {
+      disarmConfirm();
+    },
+  });
   // Confirmation d'élimination armée : Échap ou le bouton « Annuler »
   // la désarment sans toucher au comptage des voix, et elle se désarme
   // seule après quelques secondes — une confirmation oubliée ne doit
@@ -2324,16 +2620,28 @@ export function DayVoteScreen({ game, save, gameId }: { game: GameState; save: S
     // disarmConfirm ne lit que des setters stables.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [confirmId]);
+  // Arrière-plan : désarmement immédiat, minuteur gelé ou non.
+  useDisarmOnHide(Boolean(confirmId), disarmConfirm);
   useEffect(() => {
     if (!confirmFocusId) return;
     document
       .getElementById(`confirm-eliminate-${confirmFocusId}`)
       ?.focus({ preventScroll: true });
   }, [confirmFocusId]);
-  useEffect(() => {
-    saveServanteDraft(gameId, game, "narrator", servanteSwap);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameId, servanteSwap]);
+  usePersistedServanteDraft(gameId, game, "narrator", servanteSwap);
+  // Le Maire ou le désigné du Bouc change pendant le comptage
+  // (correction, succession) : la couronne / le ×2 posés pour
+  // l'ancien votant s'effacent, ils ne deviennent pas ceux du nouveau.
+  const [boundMayorId, setBoundMayorId] = useState(game.mayorId);
+  if (boundMayorId !== game.mayorId) {
+    setBoundMayorId(game.mayorId);
+    if (mayorTargetId !== null) setMayorTargetId(null);
+  }
+  const [boundDoubleVoterId, setBoundDoubleVoterId] = useState(game.doubleVoteId);
+  if (boundDoubleVoterId !== game.doubleVoteId) {
+    setBoundDoubleVoterId(game.doubleVoteId);
+    if (doubleTargetId !== null) setDoubleTargetId(null);
+  }
   const alive = game.players.filter((p) => p.alive);
   const mayor = alive.find((p) => p.isMayor) ?? null;
   const bouc = alive.find((p) => playerHasRolePower(game, p, "bouc_emissaire")) ?? null;
@@ -2378,6 +2686,7 @@ export function DayVoteScreen({ game, save, gameId }: { game: GameState; save: S
     setMayorTargetId(null);
     setDoubleTargetId(null);
     setBoucSel(null);
+    setVoteResetNonce(0);
     clearVoteDraft(gameId);
     save(next);
   };
@@ -2398,7 +2707,9 @@ export function DayVoteScreen({ game, save, gameId }: { game: GameState; save: S
               son nom, puis le choix du Bouc Émissaire.
             </p>
             <div className="flex flex-wrap gap-2">
-              {alive.map((p) => {
+              {alive
+                .filter((p) => !p.idiotRevealed)
+                .map((p) => {
                 const selected = boucSel === p.id;
                 return (
                   <button
@@ -2471,7 +2782,7 @@ export function DayVoteScreen({ game, save, gameId }: { game: GameState; save: S
             déjà ajoutées à son total ci-dessous.
           </p>
         )}
-        {judge && !game.judgeUsed && (
+        {judge && canJudgeDemandSecondVote(game) && (
           <div className="flex flex-wrap items-center gap-2.5">
             <GhostButton
               onClick={() => save({ ...game, judgeUsed: true, secondVotePending: true })}
@@ -2549,7 +2860,7 @@ export function DayVoteScreen({ game, save, gameId }: { game: GameState; save: S
             )}
           </div>
         )}
-        <ul className="space-y-2">
+        <ul ref={voteRovingRef} className="space-y-2">
           {alive.map((p) => (
             <li key={p.id} className="rounded-2xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5">
               <div className="flex items-center gap-2.5">
@@ -2561,8 +2872,8 @@ export function DayVoteScreen({ game, save, gameId }: { game: GameState; save: S
                       <Crown size={12} aria-hidden /> Maire
                     </span>
                   )}
-                  {playerHasRolePower(game, p, "idiot") && p.idiotRevealed && (
-                    <span className="ml-1.5 text-xs text-[#cdbcf2]">Idiot révélé · ne vote plus</span>
+                  {idiotGraceLabel(p) && (
+                    <span className="ml-1.5 text-xs text-[#cdbcf2]">{idiotGraceLabel(p)}</span>
                   )}
                   {p.id === game.crowTargetId && (
                     <span className="ml-1.5 text-xs text-[#cdbcf2]">dont 2 voix du Corbeau</span>
@@ -2573,6 +2884,8 @@ export function DayVoteScreen({ game, save, gameId }: { game: GameState; save: S
                     <button
                       type="button"
                       id={`confirm-eliminate-${p.id}`}
+                      aria-label={`Confirmer l’élimination de ${p.name}`}
+                      data-advance-guard=""
                       onClick={() => {
                         // « Confirmer » apparaît à la place d'« Éliminer » :
                         // un double-toucher ne doit pas confirmer tout seul.
@@ -2585,6 +2898,7 @@ export function DayVoteScreen({ game, save, gameId }: { game: GameState; save: S
                     </button>
                     <button
                       type="button"
+                      id={`cancel-eliminate-${p.id}`}
                       aria-label={`Annuler l’élimination de ${p.name}`}
                       onClick={disarmConfirm}
                       className="btn-ghost shrink-0 rounded-lg px-2.5 py-2 text-sm text-[var(--dim)]"
@@ -2595,6 +2909,8 @@ export function DayVoteScreen({ game, save, gameId }: { game: GameState; save: S
                 ) : (
                   <button
                     type="button"
+                    id={`eliminate-${p.id}`}
+                    aria-label={`Éliminer ${p.name}`}
                     onClick={() => {
                       armAdvanceGuard();
                       armConfirm(p.id, true);
@@ -2735,7 +3051,35 @@ export function DayVoteScreen({ game, save, gameId }: { game: GameState; save: S
               ? `Confirmer : éliminer ${leaders[0]?.name} (${maxTotal} voix) ?`
               : `Éliminer ${leaders[0]?.name} (${maxTotal} voix)`}
       </PrimaryButton>
-      <GhostButton onClick={() => save({ ...game, phase: "day_debate" })}>← Revenir aux débats</GhostButton>
+      {tied && maxTotal > 0 && !bouc && !mayor && (
+        // Second tour sans Maire ni Bouc pour trancher : remettre les
+        // mains à zéro d'un toucher, sans recompter par-dessus le
+        // premier compte (double comptage).
+        <GhostButton
+          onClick={() => {
+            setVotes({});
+            setMayorTargetId(null);
+            setDoubleTargetId(null);
+            setVoteResetNonce((n) => n + 1);
+            disarmConfirm();
+          }}
+        >
+          Second tour : remettre les mains à zéro
+        </GhostButton>
+      )}
+      <GhostButton
+        onClick={() =>
+          save({
+            ...game,
+            phase: "day_debate",
+            scene: "day",
+            sceneText: "Le village débat : qui sont les loups ?",
+            announcement: null,
+          })
+        }
+      >
+        ← Revenir aux débats
+      </GhostButton>
     </div>
   );
 }
@@ -2767,6 +3111,7 @@ export function GameOverScreen({
       document.removeEventListener("keydown", onKey);
     };
   }, [confirmRestart]);
+  useDisarmOnHide(confirmRestart, () => setConfirmRestart(false));
   return (
     <div className="space-y-4">
       <StepCard

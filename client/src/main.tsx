@@ -3,6 +3,9 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+// Déclare les @font-face (assets séparés, voir fonts.ts) avant le
+// premier rendu, pour que le texte naisse déjà dans ses polices.
+import "./fonts";
 import "./theme.css";
 // Before rendering: stamps the device target on <html> (see spaceTarget.ts).
 import "./spaceTarget";

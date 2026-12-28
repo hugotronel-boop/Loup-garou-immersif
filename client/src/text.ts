@@ -49,6 +49,27 @@ export function truncateUtf16(text: string, max: number): string {
   return out.replace(/\u200D+$/, "");
 }
 
+/**
+ * Ellipse au milieu, sur frontières de graphèmes : garde le début ET
+ * la fin (« Joueur01…long-01 ») pour que deux prénoms longs à préfixe
+ * commun restent distinguables sur une étiquette étroite, là où une
+ * troncature simple les rendait identiques. Jamais de demi-emoji ni
+ * d'accent séparé de sa lettre : on compte en graphèmes, pas en
+ * unités UTF-16. En deçà de head + tail + 1 graphèmes, le texte
+ * revient entier.
+ */
+export function middleEllipsis(text: string, head: number, tail: number): string {
+  const clean = stripLoneSurrogates(text);
+  const graphemes: string[] = [];
+  if (segmenter) {
+    for (const { segment } of segmenter.segment(clean)) graphemes.push(segment);
+  } else {
+    for (const ch of clean) graphemes.push(ch);
+  }
+  if (graphemes.length <= head + tail + 1) return clean;
+  return `${graphemes.slice(0, head).join("")}…${graphemes.slice(-tail).join("")}`;
+}
+
 /** Coupe avec ellipse visible, ellipse comprise dans la borne : le
  *  résultat ne dépasse jamais `max` unités UTF-16. */
 export function clampWithEllipsis(text: string, max: number): string {

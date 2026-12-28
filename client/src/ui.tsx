@@ -1,12 +1,16 @@
 // Shared narrator UI pieces: player chips, pickers, buttons, chapter cards.
 
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { ChevronDown, ChevronUp, Crown, Heart, Maximize, Minimize, RectangleHorizontal, RectangleVertical } from "lucide-react";
 import type { GameState, Player } from "./game";
 import { applyPlayerRenames, movePlayerSeat, roleOf } from "./game";
 import { OrnamentRule, RoleMedallion } from "./icons";
 import { armAdvanceGuard, claimAdvance } from "./tapGuard";
 import { truncateUtf16 } from "./text";
+import { normalizePlayerName, playerNameKey } from "./search";
+import { isRovingKey, rovingRescueIndex, rovingTargetIndex, shouldRescueRovingFocus } from "./roving";
+
+export { normalizePlayerName, playerNameKey };
 
 /**
  * Roulette horizontale (accueil, règles, personnages, texte du
@@ -21,12 +25,16 @@ export function useRouletteEdges<T extends HTMLElement>(dep: unknown) {
   useEffect(() => {
     const el = ref.current;
     if (!el) {
-      setEdges({ left: false, right: false });
+      setEdges((prev) => (prev.left || prev.right ? { left: false, right: false } : prev));
       return;
     }
     const update = () => {
       const max = el.scrollWidth - el.clientWidth;
-      setEdges({ left: el.scrollLeft > 4, right: el.scrollLeft < max - 4 });
+      const left = el.scrollLeft > 4;
+      const right = el.scrollLeft < max - 4;
+      // Même état si les booléens n'ont pas changé : le défilement ne
+      // re-rend pas la page entière à chaque pixel.
+      setEdges((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
     };
     update();
     el.addEventListener("scroll", update, { passive: true });
@@ -68,6 +76,170 @@ export function useRouletteEdges<T extends HTMLElement>(dep: unknown) {
 }
 
 /**
+ * Roving tabindex d'un groupe dense : un seul arrêt Tab pour tout le
+ * groupe (roulettes accueil/règles/personnages/narrateur, plaque de
+ * prénoms, lignes du vote téléphone et projection, maisons de la
+ * table, choix de joueur du narrateur), les flèches / Home / End /
+ * PageUp / PageDown déplacent ensuite le focus dans le groupe
+ * (voir roving.ts). Le hook rend une ref callback à poser sur le
+ * conteneur ; `selector` désigne les éléments du groupe dedans.
+ *
+ * Le tabindex est géré en DOM direct (les éléments du groupe n'ont
+ * pas de prop tabIndex propre) et réappliqué à chaque mutation du
+ * conteneur : carte supprimée, confirmation qui remplace
+ * « Éliminer », bouton « − » désactivé à zéro voix… Si l'élément
+ * focalisé disparaît ou se désactive pendant une navigation au
+ * clavier, le focus est reposé sur l'élément qui a pris sa place
+ * plutôt que de retomber sur le corps de la page. Au doigt, rien ne
+ * change : aucun anneau de focus ne surgit, le swipe des roulettes
+ * et les touchers restent exactement comme avant.
+ */
+export function useRovingTabIndex<T extends HTMLElement>(
+  selector: string,
+  // Maisons de la table : le village tient déjà dans l'écran, un
+  // scrollIntoView ferait sauter la page projetée — le focus seul
+  // suffit, l'anneau doré montre la maison.
+  opts: { scrollIntoView?: boolean } = {},
+) {
+  const scrollIntoView = opts.scrollIntoView !== false;
+  const cleanupRef = useRef<(() => void) | null>(null);
+  return useCallback(
+    (container: T | null) => {
+      cleanupRef.current?.();
+      cleanupRef.current = null;
+      if (!container) return;
+      ensureModalityListeners();
+      // Élément « courant » du groupe : celui qui porte l'arrêt Tab.
+      // Il suit le focus (focusin) pour que Tab revienne là où on
+      // était, pas au début du groupe.
+      let current: HTMLElement | null = null;
+      // Dernier élément focalisé du groupe et son index, pour la
+      // reprise si le DOM le retire sous le focus.
+      let lastFocused: HTMLElement | null = null;
+      let lastFocusedIndex = -1;
+      const items = (): HTMLElement[] =>
+        Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
+          (el) =>
+            !(el as HTMLButtonElement).disabled &&
+            el.closest("[hidden]") === null &&
+            // display:none (carte filtrée, plaque masquée sur TV) :
+            // offsetParent null, sauf position fixed.
+            (el.offsetParent !== null || window.getComputedStyle(el).position === "fixed"),
+        );
+      const apply = () => {
+        const list = items();
+        if (!current || !list.includes(current)) {
+          current =
+            (lastFocused && list.includes(lastFocused) ? lastFocused : null) ?? list[0] ?? null;
+        }
+        container.querySelectorAll<HTMLElement>(selector).forEach((el) => {
+          el.tabIndex = el === current ? 0 : -1;
+        });
+        return list;
+      };
+      const rescueIfFocusLost = () => {
+        if (!lastFocused) return;
+        const list = items();
+        // Membre navigable encore présent ? Un élément masqué
+        // (display:none, classe) reste dans le DOM et activé mais
+        // sort de la liste — et le navigateur a déjà fait retomber
+        // le focus sur le corps de la page : sans reprise, la
+        // navigation au clavier repartait de zéro. Le focus vivant
+        // déjà ailleurs (confirmation focalisée par son propre
+        // effet, autre contrôle) n'est jamais volé, et au doigt
+        // aucune reprise (voir shouldRescueRovingFocus).
+        const active = document.activeElement;
+        if (
+          !shouldRescueRovingFocus({
+            focusedStillInGroup: list.includes(lastFocused),
+            focusFellToBody: !active || active === document.body,
+            modality: lastInputModality,
+          })
+        ) return;
+        const index = rovingRescueIndex(list.length, lastFocusedIndex);
+        const target = index === null ? null : list[index];
+        if (target) {
+          current = target;
+          apply();
+          target.focus({ preventScroll: true });
+        }
+      };
+      const onFocusIn = (e: FocusEvent) => {
+        const target = (e.target as HTMLElement | null)?.closest<HTMLElement>(selector);
+        if (!target || !container.contains(target)) return;
+        current = target;
+        lastFocused = target;
+        lastFocusedIndex = items().indexOf(target);
+        apply();
+      };
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.ctrlKey || e.metaKey || e.altKey || !isRovingKey(e.key)) return;
+        const target = (e.target as HTMLElement | null)?.closest<HTMLElement>(selector);
+        if (!target || !container.contains(target)) return;
+        const list = items();
+        const from = list.indexOf(target);
+        if (from < 0) return;
+        const to = rovingTargetIndex(list.length, from, e.key);
+        if (to === null) return;
+        // Même aux extrémités : la flèche ne doit ni faire défiler
+        // la page ni tourner la roulette sous le focus.
+        e.preventDefault();
+        const next = list[to];
+        if (!next || next === target) return;
+        current = next;
+        apply();
+        next.focus({ preventScroll: true });
+        // Roulette horizontale : la carte focalisée se centre comme
+        // au swipe (le scroll-margin des cartes garde une marge).
+        // preventScroll ci-dessus évite le saut vertical de page ;
+        // ce défilement-ci est horizontal, dans le conteneur.
+        if (scrollIntoView) {
+          next.scrollIntoView({
+            block: "nearest",
+            inline: "center",
+            behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
+              ? "auto"
+              : "smooth",
+          });
+        }
+      };
+      container.addEventListener("focusin", onFocusIn);
+      container.addEventListener("keydown", onKeyDown);
+      // Mutations coalescées par frame : le village de la table mute
+      // son DOM en continu (bulles, marqueurs), réappliquer le
+      // tabindex à chaque mutation coûterait plus que le groupe.
+      let frameQueued = false;
+      let frameId = 0;
+      const scheduleApply = () => {
+        if (frameQueued) return;
+        frameQueued = true;
+        frameId = window.requestAnimationFrame(() => {
+          frameQueued = false;
+          apply();
+          rescueIfFocusLost();
+        });
+      };
+      const observer =
+        typeof MutationObserver !== "undefined" ? new MutationObserver(scheduleApply) : null;
+      observer?.observe(container, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["disabled", "hidden", "class"],
+      });
+      apply();
+      cleanupRef.current = () => {
+        container.removeEventListener("focusin", onFocusIn);
+        container.removeEventListener("keydown", onKeyDown);
+        observer?.disconnect();
+        if (frameQueued) window.cancelAnimationFrame(frameId);
+      };
+    },
+    [selector, scrollIntoView],
+  );
+}
+
+/**
  * Comportement d'une vraie fenêtre modale (pavé du code, placement des
  * joueurs sur la table) : l'arrière-plan ne défile plus et ne reçoit
  * plus la tabulation tant qu'elle est ouverte, Échap la referme quand
@@ -88,6 +260,31 @@ export function useModalDialog<T extends HTMLElement>(onEscape?: () => void) {
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
+    // Arrière-plan inerte : tant que la fenêtre est ouverte (voile
+    // secret, pavé du code collectif, popup d'attribution, placement
+    // des joueurs), tout ce qui n'est pas elle — ni un ancêtre qui la
+    // contient — reçoit `inert` : ni tabulation, ni clic, ni
+    // navigation au lecteur d'écran vers les secrets derrière. On
+    // remonte de la fenêtre au corps de la page en rendant inertes
+    // les frères de chaque ancêtre ; l'état antérieur de chacun est
+    // restauré à la fermeture, avant de rendre le focus, pour que le
+    // bouton d'origine soit de nouveau atteignable. Les navigateurs
+    // sans `inert` gardent le piège de tabulation ci-dessous.
+    const inerted: { el: HTMLElement; wasInert: boolean }[] = [];
+    if (ref.current) {
+      let node: HTMLElement | null = ref.current;
+      while (node && node !== document.body) {
+        const parent: HTMLElement | null = node.parentElement;
+        if (!parent) break;
+        for (const sibling of Array.from(parent.children)) {
+          if (sibling === node || !(sibling instanceof HTMLElement)) continue;
+          const el = sibling as HTMLElement & { inert?: boolean };
+          inerted.push({ el, wasInert: el.inert === true });
+          el.inert = true;
+        }
+        node = parent;
+      }
+    }
     // Le focus entre dans la fenêtre (sauf si un autoFocus intérieur
     // l'y a déjà mis, comme le bouton « Terminé » du placement).
     if (ref.current && !ref.current.contains(document.activeElement)) {
@@ -121,6 +318,9 @@ export function useModalDialog<T extends HTMLElement>(onEscape?: () => void) {
     return () => {
       document.removeEventListener("keydown", onKey, true);
       document.body.style.overflow = previousOverflow;
+      for (const { el, wasInert } of inerted) {
+        (el as HTMLElement & { inert?: boolean }).inert = wasInert;
+      }
       if (previouslyFocused?.isConnected) {
         previouslyFocused.focus({ preventScroll: true });
       }
@@ -160,6 +360,18 @@ function ensureModalityListeners() {
   modalityListenersInstalled = true;
   document.addEventListener("keydown", () => { lastInputModality = "keyboard"; }, true);
   document.addEventListener("pointerdown", () => { lastInputModality = "pointer"; }, true);
+}
+
+/**
+ * Un élément qui apparaît (flash de choix secret, par exemple) ne doit
+ * prendre le focus que si l'on navigue au clavier : après un toucher,
+ * un anneau de focus surgissant ferait croire à une sélection, et un
+ * lecteur d'écran lirait l'étiquette du bouton focalisé. La TV passe
+ * par son propre allowWhenNoModality (D-pad sans touche locale).
+ */
+export function shouldAutoFocus(): boolean {
+  ensureModalityListeners();
+  return lastInputModality === "keyboard";
 }
 
 /**
@@ -385,12 +597,18 @@ export function FullscreenButton({
   const [available] = useState(fullscreenAvailable);
   const [refused, setRefused] = useState(false);
   const [active, setActive] = useState(fullscreenActive);
+  // La demande de plein écran est asynchrone : si l'écran public se
+  // referme avant sa réponse, le refus ne doit pas rappeler
+  // setRefused sur un bouton démonté.
+  const mountedRef = useRef(true);
   useEffect(() => {
+    mountedRef.current = true;
     const sync = () => setActive(fullscreenActive());
     document.addEventListener("fullscreenchange", sync);
     document.addEventListener("webkitfullscreenchange", sync);
     sync();
     return () => {
+      mountedRef.current = false;
       document.removeEventListener("fullscreenchange", sync);
       document.removeEventListener("webkitfullscreenchange", sync);
     };
@@ -407,7 +625,7 @@ export function FullscreenButton({
         result?.catch(() => {});
       } else if (el.requestFullscreen) {
         const result = el.requestFullscreen() as Promise<void> | undefined;
-        result?.catch(() => setRefused(true));
+        result?.catch(() => { if (mountedRef.current) setRefused(true); });
       } else {
         el.webkitRequestFullscreen?.();
       }
@@ -569,16 +787,23 @@ export function PrimaryButton({
   disabled,
   guarded,
   autoFocus,
+  ariaLabel,
+  id,
 }: {
   children: ReactNode;
   onClick: () => void;
   disabled?: boolean;
   guarded?: boolean;
   autoFocus?: boolean;
+  ariaLabel?: string;
+  id?: string;
 }) {
   return (
     <button
       type="button"
+      id={id}
+      aria-label={ariaLabel}
+      data-advance-guard={guarded ? "" : undefined}
       autoFocus={autoFocus}
       onClick={() => {
         if (guarded && !claimAdvance()) return;
@@ -599,6 +824,8 @@ export function GhostButton({
   danger,
   className,
   guarded,
+  ariaLabel,
+  id,
 }: {
   children: ReactNode;
   onClick: () => void;
@@ -606,10 +833,15 @@ export function GhostButton({
   danger?: boolean;
   className?: string;
   guarded?: boolean;
+  ariaLabel?: string;
+  id?: string;
 }) {
   return (
     <button
       type="button"
+      id={id}
+      aria-label={ariaLabel}
+      data-advance-guard={guarded ? "" : undefined}
       onClick={() => {
         if (guarded && !claimAdvance()) return;
         onClick();
@@ -630,30 +862,12 @@ export function GhostButton({
  * « jean luc » et « Jean Luc » soient reconnus comme le même prénom
  * partout où on renomme (préparation, distribution, fin de partie).
  *
- * Un prénom collé depuis une messagerie ou une note peut aussi porter
- * des caractères invisibles (largeur zéro U+200B–U+200D, U+FEFF,
- * lieur U+2060, trait d'union conditionnel U+00AD) qui rendent deux
- * prénoms visuellement identiques mais « différents » pour le contrôle
- * de doublons, et des contrôles directionnels (U+202A–U+202E,
- * U+2066–U+2069, marques U+200E/U+200F/U+061C) qui réordonneraient
- * l'affichage du nom sur la projection : tout cela est retiré. La
- * normalisation NFC fait qu'« Élise » composé et décomposé sont le
- * même prénom. Accents, traits d'union, apostrophes et espaces
- * intérieurs des prénoms normaux ne changent pas.
+ * La normalisation et la clé de comparaison vivent dans search.ts
+ * (normalizePlayerName / playerNameKey, ré-exportées ci-dessus) :
+ * invisibles retirés hors séquences emoji, accents dépliés et
+ * confusables fondus dans la clé, pour qu'aucun quasi-doublon visuel
+ * ne cohabite sur deux boutons identiques à l'œil.
  */
-export function normalizePlayerName(raw: string): string {
-  return raw
-    .normalize("NFC")
-    .replace(/[\u200B-\u200F\uFEFF\u2060\u00AD\u202A-\u202E\u2066-\u2069\u061C]/g, "")
-    .trim()
-    .replace(/\s+/g, " ");
-}
-
-/** Clé de comparaison des prénoms : normalisée et sans casse. */
-export function playerNameKey(raw: string): string {
-  return normalizePlayerName(raw).toLowerCase();
-}
-
 /**
  * Modifier les prénoms des joueurs — proposé à la distribution des
  * cartes, en pleine partie (panneau Joueurs du narrateur) et en fin de
@@ -683,24 +897,56 @@ export function PlayerNamesEditor({
     Object.fromEntries(game.players.map((p) => [p.id, p.name])),
   );
   const [error, setError] = useState("");
+  // Champs en erreur (vides ou doublons) : marqués aria-invalid,
+  // reliés au message, et le focus va au premier d'entre eux.
+  const [errorIds, setErrorIds] = useState<ReadonlySet<string>>(new Set());
   const listRef = useRef<HTMLUListElement | null>(null);
+  const titleRef = useRef<HTMLHeadingElement | null>(null);
+  // Focus à l'ouverture sur le titre (le lecteur d'écran annonce
+  // l'éditeur, le clavier part du haut), retour au bouton d'ouverture
+  // à la fermeture au lieu de retomber sur le corps de la page.
+  useEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    titleRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (opener && opener.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, []);
+
+  const failValidation = (message: string, ids: string[]) => {
+    setError(message);
+    setErrorIds(new Set(ids));
+    const firstIndex = game.players.findIndex((p) => ids.includes(p.id));
+    const input = listRef.current?.querySelectorAll("input")[firstIndex];
+    input?.focus();
+    input?.select();
+  };
 
   const validate = () => {
     const names = game.players.map((p) => normalizePlayerName(drafts[p.id] ?? ""));
-    if (names.some((n) => n.length === 0)) {
-      setError("Chaque joueur doit garder un prénom : l’un des champs est vide.");
+    const emptyIds = game.players.filter((_, i) => (names[i] ?? "").length === 0).map((p) => p.id);
+    if (emptyIds.length > 0) {
+      failValidation("Chaque joueur doit garder un prénom : l’un des champs est vide.", emptyIds);
       return;
     }
-    const seen = new Set<string>();
-    for (const n of names) {
+    const seen = new Map<string, string>();
+    for (let i = 0; i < names.length; i++) {
+      const n = names[i] ?? "";
       const key = playerNameKey(n);
-      if (seen.has(key)) {
-        setError(`« ${n} » est déjà dans la liste : deux joueurs ne peuvent pas porter le même prénom.`);
+      const firstId = seen.get(key);
+      if (firstId) {
+        const dupId = game.players[i]?.id;
+        failValidation(
+          `« ${n} » est déjà dans la liste : deux joueurs ne peuvent pas porter le même prénom.`,
+          dupId ? [firstId, dupId] : [firstId],
+        );
         return;
       }
-      seen.add(key);
+      const id = game.players[i]?.id;
+      if (id) seen.set(key, id);
     }
     setError("");
+    setErrorIds(new Set());
     // L'éditeur se referme et la page se resserre : armer le garde pour
     // que le second toucher d'un double-toucher ne tombe pas sur le
     // bouton d'avancement remonté à cet endroit.
@@ -721,7 +967,7 @@ export function PlayerNamesEditor({
   return (
     <section className="panel texture-grain p-5" aria-label="Modifier les prénoms des joueurs">
       <p className="font-sc text-[12px] uppercase text-[var(--accent-hi)]">Les joueurs</p>
-      <h3 className="font-display mt-0.5 text-[21px] leading-tight">
+      <h3 ref={titleRef} tabIndex={-1} className="font-display mt-0.5 text-[21px] leading-tight outline-none">
         {seatOrder ? "Modifier les prénoms et les places" : "Modifier les prénoms"}
       </h3>
       <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
@@ -732,10 +978,12 @@ export function PlayerNamesEditor({
       </p>
       <ul ref={listRef} className="mt-3 divide-y divide-[var(--border)]">
         {game.players.map((p, i) => (
-          <li key={p.id} className="flex items-center gap-2 py-1.5">
+          <li key={p.id} className="flex flex-wrap items-center gap-2 py-1.5">
             <span className="w-6 shrink-0 text-center text-sm text-[var(--dim)]">{i + 1}</span>
             <input
               aria-label={`Prénom du joueur ${i + 1} (actuellement ${p.name})`}
+              aria-invalid={errorIds.has(p.id) || undefined}
+              aria-describedby={errorIds.has(p.id) ? "names-editor-error" : undefined}
               value={drafts[p.id] ?? ""}
               maxLength={40}
               autoCapitalize="words"
@@ -743,7 +991,16 @@ export function PlayerNamesEditor({
               spellCheck={false}
               autoComplete="off"
               enterKeyHint={i < game.players.length - 1 ? "next" : "done"}
-              onChange={(e) => setDrafts((d) => ({ ...d, [p.id]: truncateUtf16(e.target.value, 40) }))}
+              onChange={(e) => {
+                setDrafts((d) => ({ ...d, [p.id]: truncateUtf16(e.target.value, 40) }));
+                if (errorIds.has(p.id)) {
+                  setErrorIds((prev) => {
+                    const next = new Set(prev);
+                    next.delete(p.id);
+                    return next;
+                  });
+                }
+              }}
               onKeyDown={(e) => {
                 // Entrée enchaîne sur le prénom suivant sans refermer
                 // le clavier ; sur le dernier, elle valide la liste.
@@ -754,14 +1011,18 @@ export function PlayerNamesEditor({
                 if (next) next.focus();
                 else validate();
               }}
-              className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-[var(--text)]"
+              className={`min-w-[8rem] flex-1 rounded-lg border bg-[var(--surface-2)] px-3 py-2 text-[var(--text)] ${errorIds.has(p.id) ? "border-[#a83226]" : "border-[var(--border)]"}`}
             />
-            {seatOrder && <SeatOrderButtons game={game} player={p} index={i} save={save} />}
+            {seatOrder && (
+              <span className="ml-auto shrink-0">
+                <SeatOrderButtons game={game} player={p} index={i} save={save} />
+              </span>
+            )}
           </li>
         ))}
       </ul>
       {error && (
-        <p role="alert" className="mt-2.5 text-sm text-[#e88a80]">
+        <p id="names-editor-error" role="alert" className="mt-2.5 text-sm text-[#e88a80]">
           {error}
         </p>
       )}
@@ -860,10 +1121,13 @@ export function PlayerPicker({
   const candidates = game.players.filter(
     (p) => (!aliveOnly || p.alive) && p.id !== excludeId && !(excludeIds ?? []).includes(p.id),
   );
+  // Un seul arrêt Tab pour la grille de prénoms, flèches ensuite :
+  // à 47 joueurs, chaque tour de nuit demandait sinon 47 Tab.
+  const rovingRef = useRovingTabIndex<HTMLDivElement>("button");
   return (
     <div>
       <p className="font-sc mb-2.5 text-[13px] uppercase text-[var(--dim)]">{label}</p>
-      <div className="flex flex-wrap gap-2">
+      <div ref={rovingRef} className="flex flex-wrap gap-2">
         {candidates.map((p) => {
           const role = roleOf(p);
           const selected = p.id === selectedId;

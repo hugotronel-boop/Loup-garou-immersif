@@ -24,6 +24,15 @@ import { VillageCharacter, preloadVillageCharacters, type WolfKind } from "./cha
 import type { MovementSoundSource } from "./footsteps";
 import type { VillageObstacle } from "./villagePath";
 import { VillageSocialDirector, type ChatPair } from "./villageSocial";
+import { disposeOwnedObject } from "./dispose3d";
+import { mergeStaticMeshes } from "./mergeStatic";
+import {
+  decideQualityStep,
+  pixelRatioCapForHouses,
+  shadowMapSizeForHouses,
+  smokePuffPhase,
+  smokePuffsForHouses,
+} from "./villageQuality";
 
 export type VillageLighting = "day" | "dawn" | "night";
 
@@ -56,6 +65,13 @@ export interface Village3DToken {
 const ROOF_COLORS = ["#8a4a32", "#7c3f2e", "#96603a", "#6e4a3a", "#855038", "#75452f", "#8f5a3d", "#7a4636"];
 const WALL_TINTS = ["#f2e3c2", "#eed9b8", "#e8dcc0", "#f0dfc8", "#e6d3ae", "#eee0c4", "#e9d8ba", "#f4e7cc"];
 const ACCENT_COLORS = ["#7a4a8c", "#3f6d8e", "#8c4a4a", "#4a7a52", "#b07a35", "#54608c", "#8c6a3f", "#6d8c3f"];
+
+// Vitres des maisons : allumées le soir, verre pâle le jour (et
+// maison endeuillée). Constantes parsées une fois — la boucle
+// d'images les copie, elle ne re-parse plus « #ffd98a » pour
+// chaque maison à chaque image.
+const PANE_LIT = new THREE.Color("#ffd98a");
+const PANE_DAY = new THREE.Color("#9fb8c4");
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
@@ -114,7 +130,10 @@ function brushStrokes(
   g.globalAlpha = 1;
 }
 
-function makeTextures() {
+// Exportés pour les mesures et tests de fluidité (comptage des
+// maillages par maison/décor, avant/après fusion) : l'application
+// elle-même ne s'en sert que dans ce fichier.
+export function makeTextures() {
   const grass = paintedTexture(
     512,
     (g, s) => {
@@ -291,8 +310,12 @@ type Textures = ReturnType<typeof makeTextures>;
 
 /* ------------------------------------------------------- fabrique */
 
-interface Factory {
+export interface Factory {
   tex: Textures;
+  /** Géométries/matériaux des caches, partagés entre maisons et décor :
+   *  jamais disposés quand une maison sort en cours de session. */
+  sharedGeometries: ReadonlySet<THREE.BufferGeometry>;
+  sharedMaterials: ReadonlySet<THREE.Material>;
   mat: (color: string, opts?: Partial<THREE.MeshStandardMaterialParameters>) => THREE.MeshStandardMaterial;
   box: (w: number, h: number, d: number, m: THREE.Material) => THREE.Mesh;
   cyl: (rt: number, rb: number, h: number, m: THREE.Material, seg?: number) => THREE.Mesh;
@@ -300,23 +323,32 @@ interface Factory {
   cone: (r: number, h: number, m: THREE.Material, seg?: number) => THREE.Mesh;
 }
 
-function makeFactory(tex: Textures): Factory {
+export function makeFactory(tex: Textures): Factory {
   const geoCache = new Map<string, THREE.BufferGeometry>();
   const matCache = new Map<string, THREE.MeshStandardMaterial>();
+  const sharedGeometries = new Set<THREE.BufferGeometry>();
+  const sharedMaterials = new Set<THREE.Material>();
   const geo = (key: string, make: () => THREE.BufferGeometry) => {
     let g = geoCache.get(key);
     if (!g) {
       g = make();
       geoCache.set(key, g);
+      sharedGeometries.add(g);
     }
     return g;
   };
   const mat: Factory["mat"] = (color, opts) => {
-    const key = `${color}|${JSON.stringify(opts ?? {})}`;
+    // Clé sans sérialiser la texture (JSON.stringify d'une Texture
+    // avertit en console à chaque appel) : son uuid suffit.
+    const key =
+      `${color}|${opts?.map?.uuid ?? ""}|${opts?.roughness ?? ""}|${opts?.metalness ?? ""}` +
+      `|${opts?.flatShading ? 1 : 0}|${opts?.side ?? ""}|${opts?.transparent ? 1 : 0}` +
+      `|${opts?.opacity ?? ""}|${opts?.emissive instanceof THREE.Color ? opts.emissive.getHexString() : String(opts?.emissive ?? "")}`;
     let m = matCache.get(key);
     if (!m) {
       m = new THREE.MeshStandardMaterial({ color, roughness: 0.88, metalness: 0, ...opts });
       matCache.set(key, m);
+      sharedMaterials.add(m);
     }
     return m;
   };
@@ -334,6 +366,8 @@ function makeFactory(tex: Textures): Factory {
   };
   return {
     tex,
+    sharedGeometries,
+    sharedMaterials,
     mat,
     box: (w, h, d, m) => mesh(geo(`b${w},${h},${d}`, () => new THREE.BoxGeometry(w, h, d)), m),
     cyl: (rt, rb, h, m, seg = 10) =>
@@ -350,7 +384,7 @@ function place<T extends THREE.Object3D>(obj: T, x: number, y: number, z: number
 
 /* ---------------------------------------------------------- maisons */
 
-interface HouseObj {
+export interface HouseObj {
   group: THREE.Group;
   wallMat: THREE.MeshStandardMaterial;
   roofMat: THREE.MeshStandardMaterial;
@@ -369,8 +403,15 @@ interface HouseObj {
   phase: number;
 }
 
-/** Une chaumière à colombages, largeur 1, porte vers +Z (la place). */
-function buildHouse(f: Factory, index: number, detail: boolean): HouseObj {
+/** Une chaumière à colombages, largeur 1, porte vers +Z (la place).
+ *  smokePuffs : bouffées de fumée de la cheminée, par palier de
+ *  taille du village (voir smokePuffsForHouses). */
+export function buildHouse(
+  f: Factory,
+  index: number,
+  detail: boolean,
+  smokePuffs: number,
+): HouseObj {
   const { tex } = f;
   const wallColor = WALL_TINTS[index % WALL_TINTS.length] ?? "#f2e3c2";
   const roofColor = ROOF_COLORS[index % ROOF_COLORS.length] ?? "#8a4a32";
@@ -449,7 +490,7 @@ function buildHouse(f: Factory, index: number, detail: boolean): HouseObj {
   g.add(place(f.box(0.14, 0.38, 0.14, stoneMat), 0.29, 1.02, -0.13));
   g.add(place(f.box(0.19, 0.055, 0.19, stoneMat), 0.29, 1.22, -0.13));
   const smoke: THREE.Sprite[] = [];
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < smokePuffs; i++) {
     const sp = new THREE.Sprite(
       new THREE.SpriteMaterial({ map: tex.smoke, transparent: true, opacity: 0, depthWrite: false }),
     );
@@ -605,6 +646,13 @@ function buildHouse(f: Factory, index: number, detail: boolean): HouseObj {
   cross.visible = false;
   g.add(cross);
 
+  // Fusion du statique par matériau (voir mergeStatic.ts) : la
+  // croix de deuil reste à part (elle apparaît à la mort), les
+  // fumées et le halo de lanterne sont des sprites, intacts. Les
+  // matériaux murs/toit/volets/vitres restent ceux de la maison :
+  // deuil et fenêtres allumées continuent de les piloter.
+  mergeStaticMeshes(g, (obj) => obj === cross);
+
   return {
     group: g,
     wallMat,
@@ -672,7 +720,7 @@ const STALL_SPOTS: [number, number, number, string][] = [
 ];
 
 /** Arbre du village, hauteur ~1 : feuillu en boules peintes ou sapin. */
-function buildTree(f: Factory, index: number): { group: THREE.Group; crown: THREE.Group } {
+export function buildTree(f: Factory, index: number): { group: THREE.Group; crown: THREE.Group } {
   const { tex } = f;
   const g = new THREE.Group();
   const crown = new THREE.Group();
@@ -740,11 +788,15 @@ function buildTree(f: Factory, index: number): { group: THREE.Group; crown: THRE
     }
   }
   g.add(crown);
+  // Fusion statique : la couronne balance d'un bloc (ses boules
+  // fusionnées par teinte), le tronc et ses branches aussi.
+  mergeStaticMeshes(crown);
+  mergeStaticMeshes(g, (obj) => obj === crown);
   return { group: g, crown };
 }
 
 /** Étal du marché, auvent rayé, largeur ~1. */
-function buildStall(f: Factory, color: string, index: number): THREE.Group {
+export function buildStall(f: Factory, color: string, index: number): THREE.Group {
   const { tex } = f;
   const g = new THREE.Group();
   const woodMat = f.mat("#8a6a48", { map: tex.wood });
@@ -796,11 +848,12 @@ function buildStall(f: Factory, color: string, index: number): THREE.Group {
   });
   // tonneau à côté
   g.add(place(f.cyl(0.11, 0.125, 0.27, f.mat("#7e5f3f", { map: tex.wood }), 11), 0.62, 0.135, 0.12));
+  mergeStaticMeshes(g);
   return g;
 }
 
 /** Réverbère de la place, hauteur ~1,6. */
-function buildLamp(f: Factory): {
+export function buildLamp(f: Factory): {
   group: THREE.Group;
   paneMat: THREE.MeshStandardMaterial;
   glow: THREE.Sprite;
@@ -840,11 +893,13 @@ function buildLamp(f: Factory): {
   glow.scale.set(1.7, 1.7, 1);
   glow.position.y = 1.52;
   g.add(glow);
+  // Fusion statique, vitre exclue : son émission pulse la nuit.
+  mergeStaticMeshes(g, (obj) => obj === pane);
   return { group: g, paneMat, glow };
 }
 
 /** Le puits de la place, rayon ~0,55. */
-function buildWell(f: Factory): { group: THREE.Group; water: THREE.Mesh } {
+export function buildWell(f: Factory): { group: THREE.Group; water: THREE.Mesh } {
   const { tex } = f;
   const g = new THREE.Group();
   const stoneMat = f.mat("#a39a88", { map: tex.stone });
@@ -888,6 +943,8 @@ function buildWell(f: Factory): { group: THREE.Group; water: THREE.Mesh } {
   const ridge = place(f.cyl(0.032, 0.032, 1.32, darkWood, 8), 0, 1.47, 0);
   ridge.rotation.z = Math.PI / 2;
   g.add(ridge);
+  // Fusion statique, eau exclue : son émission scintille.
+  mergeStaticMeshes(g, (obj) => obj === water);
   return { group: g, water };
 }
 
@@ -1025,7 +1082,16 @@ export function Village3D(props: Village3DProps) {
       propsRef.current.onFail();
       return;
     }
-    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    // Mouvement réduit suivi en direct : basculer le réglage du
+    // système en pleine partie (projecteur, accessibilité) doit
+    // calmer le village aussitôt, comme le CSS le fait déjà pour
+    // l'interface — pas seulement au prochain montage de l'écran.
+    const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let reducedMotion = reducedMotionQuery.matches;
+    const onReducedMotionChange = () => {
+      reducedMotion = reducedMotionQuery.matches;
+    };
+    reducedMotionQuery.addEventListener("change", onReducedMotionChange);
     // Les modèles des personnages partent en chargement dès
     // l'ouverture de la table, avant même le premier villageois.
     preloadVillageCharacters();
@@ -1033,10 +1099,17 @@ export function Village3D(props: Village3DProps) {
     // téléphone à écran 3×, chaque pixel du canevas couvrait 2×2
     // pixels d'écran et les silhouettes des personnages — quelques
     // dizaines de pixels de haut — rampaient de pixel en pixel en
-    // avançant : un tremblement de haut en bas. Si l'appareil ne suit
-    // pas, la boucle d'images redescend par paliers (voir plus bas)
-    // plutôt que de laisser la cadence s'effondrer.
-    let pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    // avançant : un tremblement de haut en bas. Le plafond descend
+    // par palier quand le village grandit (voir villageQuality.ts),
+    // et si l'appareil ne suit pas, la boucle d'images redescend
+    // encore par paliers (voir plus bas) plutôt que de laisser la
+    // cadence s'effondrer ; elle remonte lentement quand l'appareil
+    // suit largement.
+    let pixelRatioCap = pixelRatioCapForHouses(
+      propsRef.current.houses.length,
+      window.devicePixelRatio || 1,
+    );
+    let pixelRatio = pixelRatioCap;
     renderer.setPixelRatio(pixelRatio);
     renderer.shadowMap.enabled = true;
     // PCF douce : les bords d'ombre des personnages ne scintillent plus
@@ -1066,7 +1139,12 @@ export function Village3D(props: Village3DProps) {
     const sun = new THREE.DirectionalLight("#ffe3ae", 2.7);
     sun.position.set(17, 27, 11);
     sun.castShadow = true;
-    sun.shadow.mapSize.set(2048, 2048);
+    // Carte d'ombre par palier de taille de village (2048 jusqu'à
+    // 26 maisons, 1536 puis 1024 au-delà) : sa passe redessine
+    // tous les projeteurs chaque image, son coût suit le carré de
+    // sa taille.
+    let shadowTierSize = shadowMapSizeForHouses(propsRef.current.houses.length);
+    sun.shadow.mapSize.set(shadowTierSize, shadowTierSize);
     sun.shadow.camera.left = -21;
     sun.shadow.camera.right = 21;
     sun.shadow.camera.top = 21;
@@ -1077,6 +1155,16 @@ export function Village3D(props: Village3DProps) {
     sun.shadow.normalBias = 0.03;
     scene.add(sun);
     scene.add(sun.target);
+    // Changer la taille de la carte d'ombre : l'ancienne texture
+    // est libérée, three en alloue une neuve à la prochaine image.
+    const applyShadowSize = (size: number) => {
+      if (sun.shadow.mapSize.x === size) return;
+      sun.shadow.mapSize.set(size, size);
+      if (sun.shadow.map) {
+        sun.shadow.map.dispose();
+        sun.shadow.map = null;
+      }
+    };
     // halo chaud de la place, la nuit
     const plazaLight = new THREE.PointLight("#ffb84d", 0, 30, 1.6);
     plazaLight.position.set(0, 4.5, 0);
@@ -1187,6 +1275,8 @@ export function Village3D(props: Village3DProps) {
       reed.rotation.z = (hash01(i * 3) - 0.5) * 0.35;
       pond.add(reed);
     }
+    // Fusion statique (roseaux compris), reflet exclu : il glisse.
+    mergeStaticMeshes(pond, (obj) => obj === pondShine);
     addDecor(pond, { x: 0.118, y: 0.862 }, 0.172, 0, 0.004);
 
     // puits, étals, réverbères, arbres
@@ -1209,7 +1299,10 @@ export function Village3D(props: Village3DProps) {
       return { ...tree, phase: hash01(i * 23) * Math.PI * 2 };
     });
 
-    // collines et forêt lointaine, au nord du village
+    // collines et forêt lointaine, au nord du village : posées en
+    // coordonnées monde, fusionnées par matériau en trois maillages
+    // (deux teintes de collines, les 46 pins) au lieu de 51.
+    const backdrop = new THREE.Group();
     const hillMat = f.mat("#4a7050", { map: tex.foliage, flatShading: true });
     const hillMat2 = f.mat("#3d6258", { map: tex.foliage, flatShading: true });
     [
@@ -1222,7 +1315,7 @@ export function Village3D(props: Village3DProps) {
       const hill = place(f.sphere(r ?? 30, i % 2 ? hillMat2 : hillMat, 18, 12), x ?? 0, -(r ?? 30) + (h ?? 9), z ?? -50);
       hill.castShadow = false;
       hill.receiveShadow = false;
-      scene.add(hill);
+      backdrop.add(hill);
     });
     const farPineMat = f.mat("#2a5234", { map: tex.foliage, flatShading: true });
     for (let i = 0; i < 46; i++) {
@@ -1232,8 +1325,10 @@ export function Village3D(props: Village3DProps) {
       const pine = place(f.cone(h * 0.3, h, farPineMat, 8), x, h / 2 - 0.2, z);
       pine.castShadow = false;
       pine.receiveShadow = false;
-      scene.add(pine);
+      backdrop.add(pine);
     }
+    mergeStaticMeshes(backdrop);
+    scene.add(backdrop);
 
     // lune, étoiles, nuages, oiseaux
     const moonMat = new THREE.MeshBasicMaterial({ color: "#f2ead2", transparent: true, opacity: 0, fog: false });
@@ -1297,6 +1392,9 @@ export function Village3D(props: Village3DProps) {
         cloud.add(puff);
       }
       cloud.position.set(-52 + hash01(i * 41) * 104, 15 + hash01(i * 43) * 8, -46 - hash01(i * 47) * 14);
+      // Les bouffées fusionnées en un maillage : le nuage dérive
+      // d'un bloc, comme avant.
+      mergeStaticMeshes(cloud);
       scene.add(cloud);
       clouds.push({ group: cloud, speed: 0.35 + hash01(i * 53) * 0.5 });
     }
@@ -1434,13 +1532,18 @@ export function Village3D(props: Village3DProps) {
     const vminFracY = (vmin: number) => (vmin / 100) * (Math.min(viewW, viewH) / viewH);
 
     const houses = new Map<string, HouseObj>();
-    const paths = new Map<string, THREE.Mesh>();
     const tokens = new Map<string, VillageCharacter>();
     // Interactions entre personnages : évitement mutuel et courtes
     // discussions du jour, bulles comprises (voir villageSocial.ts).
     const social = new VillageSocialDirector();
     let chatSignature = "";
     let houseDetail: boolean | null = null;
+    let houseSmokePuffs: number | null = null;
+    // Index des jetons par id pour les pas ambiants, réutilisé d'une
+    // image à l'autre (vidé puis rempli) plutôt que recréé.
+    const tokenById = new Map<string, Village3DToken>();
+    // Joueurs en discussion (bulles), même réutilisation.
+    const chattingIds = new Set<string>();
     let instancedForSize = "";
     // Emprises au sol des objets des lieux (maisons, puits, étals,
     // réverbères, arbres, mare, rochers) : les personnages les
@@ -1459,9 +1562,34 @@ export function Village3D(props: Village3DProps) {
       polygonOffset: true,
       polygonOffsetFactor: -1,
     });
+    // Les chemins de terre, un par maison, même géométrie et même
+    // matériau : un seul maillage instancié (47 instances au plus)
+    // au lieu d'un draw call par maison. Matrices réécrites à
+    // chaque sync, comme les positions d'avant.
+    const pathMesh = new THREE.InstancedMesh(pathGeo, pathMat, 47);
+    pathMesh.receiveShadow = true;
+    pathMesh.count = 0;
+    // Étalé sur tout le village, toujours dans le cadre fixe.
+    pathMesh.frustumCulled = false;
+    scene.add(pathMesh);
+    const pathDummy = new THREE.Object3D();
 
     const sync = () => {
       const p = propsRef.current;
+      // Palier de qualité du village : quand le nombre de maisons
+      // franchit un seuil, carte d'ombre et plafond de résolution
+      // suivent (la résolution ne descend que si elle dépasse le
+      // nouveau plafond ; la remontée reste à la boucle d'images).
+      const tierSize = shadowMapSizeForHouses(p.houses.length);
+      if (tierSize !== shadowTierSize) {
+        shadowTierSize = tierSize;
+        applyShadowSize(tierSize);
+      }
+      pixelRatioCap = pixelRatioCapForHouses(p.houses.length, window.devicePixelRatio || 1);
+      if (pixelRatio > pixelRatioCap) {
+        pixelRatio = pixelRatioCap;
+        renderer.setPixelRatio(pixelRatio);
+      }
       viewW = Math.max(1, container.clientWidth);
       viewH = Math.max(1, container.clientHeight);
       camera.aspect = viewW / viewH;
@@ -1554,11 +1682,19 @@ export function Village3D(props: Village3DProps) {
 
       /* maisons et chemins */
       const detail = p.houses.length <= 26;
-      if (houseDetail !== null && houseDetail !== detail) {
-        for (const h of houses.values()) scene.remove(h.group);
+      const smokePuffs = smokePuffsForHouses(p.houses.length);
+      if (
+        houseDetail !== null &&
+        (houseDetail !== detail || houseSmokePuffs !== smokePuffs)
+      ) {
+        for (const h of houses.values()) {
+          scene.remove(h.group);
+          disposeOwnedObject(h.group, f.sharedGeometries, f.sharedMaterials);
+        }
         houses.clear();
       }
       houseDetail = detail;
+      houseSmokePuffs = smokePuffs;
       const seenHouses = new Set<string>();
       const houseFootprints: { pos: THREE.Vector3; rot: number; width: number; alive: boolean }[] =
         [];
@@ -1566,7 +1702,7 @@ export function Village3D(props: Village3DProps) {
         seenHouses.add(house.id);
         let obj = houses.get(house.id);
         if (!obj) {
-          obj = buildHouse(f, house.index, detail);
+          obj = buildHouse(f, house.index, detail, smokePuffs);
           houses.set(house.id, obj);
           scene.add(obj.group);
           obj.scaleCurrent = 0;
@@ -1583,33 +1719,26 @@ export function Village3D(props: Village3DProps) {
         obj.scaleTarget = width * (house.selected ? 1.08 : house.picked ? 1.035 : 1);
         if (obj.scaleCurrent === 0) obj.scaleCurrent = obj.scaleTarget;
 
-        let path = paths.get(house.id);
-        if (!path) {
-          path = new THREE.Mesh(pathGeo, pathMat);
-          path.receiveShadow = true;
-          paths.set(house.id, path);
-          scene.add(path);
-        }
         const start = centerWorld.clone().lerp(pos, 0.14);
         const dir = pos.clone().sub(start);
         const length = Math.max(0.01, dir.length());
         const mid = start.clone().add(pos).multiplyScalar(0.5);
-        path.position.set(mid.x, 0.01 + i * 0.00035, mid.z);
-        path.rotation.y = -Math.atan2(dir.z, dir.x);
-        path.scale.set(length, 1, width * 0.24);
+        pathDummy.position.set(mid.x, 0.01 + i * 0.00035, mid.z);
+        pathDummy.rotation.set(0, -Math.atan2(dir.z, dir.x), 0);
+        pathDummy.scale.set(length, 1, width * 0.24);
+        pathDummy.updateMatrix();
+        pathMesh.setMatrixAt(i, pathDummy.matrix);
       });
+      pathMesh.count = Math.min(p.houses.length, 47);
+      pathMesh.instanceMatrix.needsUpdate = true;
       for (const [id, obj] of houses) {
         if (!seenHouses.has(id)) {
           scene.remove(obj.group);
+          disposeOwnedObject(obj.group, f.sharedGeometries, f.sharedMaterials);
           houses.delete(id);
         }
       }
-      for (const [id, path] of paths) {
-        if (!seenHouses.has(id)) {
-          scene.remove(path);
-          paths.delete(id);
-        }
-      }
+
 
       /* Emprises des objets des lieux, en cercles au sol : maisons
          (deux cercles, plus la croix des maisons endeuillées), puits,
@@ -1710,12 +1839,18 @@ export function Village3D(props: Village3DProps) {
       for (const [id, character] of tokens) {
         if (!seenTokens.has(id)) {
           scene.remove(character.group);
+          character.dispose();
           tokens.delete(id);
         }
       }
     };
     syncRef.current = sync;
 
+    // Qualité adaptative : moyenne glissante du temps d'image,
+    // contrôlée toutes les ~60 images après l'échauffement.
+    let frameEma = 16;
+    let frameCount = 0;
+    let qualityGoodChecks = 0;
     const resize = () => {
       const w = Math.max(1, container.clientWidth);
       const h = Math.max(1, container.clientHeight);
@@ -1725,6 +1860,36 @@ export function Village3D(props: Village3DProps) {
     const observer = new ResizeObserver(resize);
     observer.observe(container);
     resize();
+    // Branchement d'un projecteur / déplacement vers un autre écran /
+    // zoom navigateur : le devicePixelRatio peut changer sans que la
+    // taille CSS du conteneur bouge (ResizeObserver ne voit rien).
+    // Sans suivi, le rendu gardait l'ancienne résolution — flou sur
+    // l'écran fin, ou sur-échantillonné (donc lent) sur le projecteur.
+    // On suit le DPR par media query, on repart de la résolution du
+    // nouvel écran et on réarme l'adaptation de cadence.
+    let dprQuery: MediaQueryList | null = null;
+    const onDprChange = () => {
+      pixelRatioCap = pixelRatioCapForHouses(
+        propsRef.current.houses.length,
+        window.devicePixelRatio || 1,
+      );
+      pixelRatio = pixelRatioCap;
+      renderer.setPixelRatio(pixelRatio);
+      // Nouvel écran, nouvelle chance : la carte d'ombre repart à
+      // son palier, l'adaptation de cadence se réarme.
+      applyShadowSize(shadowTierSize);
+      frameEma = 16;
+      frameCount = 0;
+      qualityGoodChecks = 0;
+      resize();
+      watchDpr();
+    };
+    const watchDpr = () => {
+      dprQuery?.removeEventListener("change", onDprChange);
+      dprQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      dprQuery.addEventListener("change", onDprChange);
+    };
+    watchDpr();
 
     /* ---- lumière qui glisse entre jour, aube et nuit ---- */
     const startPreset = LIGHT_PRESETS[propsRef.current.lighting];
@@ -1744,11 +1909,12 @@ export function Village3D(props: Village3DProps) {
     let raf = 0;
     let last = performance.now();
     let failed = false;
-    // Résolution adaptative : moyenne glissante du temps d'image,
-    // contrôlée toutes les ~90 images après l'échauffement.
-    let frameEma = 16;
-    let frameCount = 0;
-    const clockStart = last;
+    // Horloge de scène accumulée image par image (dt plafonné) :
+    // en arrière-plan, requestAnimationFrame s'arrête et l'horloge
+    // murale sautait au retour — fumées, lucioles, brume et oiseaux
+    // téléportés dans leur cycle. Ici le temps de scène gèle avec
+    // l'écran, comme la marche des personnages.
+    let sceneTime = 0;
     const projectV = new THREE.Vector3();
 
     const frame = (now: number) => {
@@ -1763,20 +1929,46 @@ export function Village3D(props: Village3DProps) {
         last = now;
         // Si la cadence s'effondre durablement (projecteur modeste,
         // très grande partie), on redescend la résolution de rendu
-        // par paliers : une image un peu plus douce mais régulière
-        // vaut mieux qu'une image nette qui avance par saccades.
+        // par paliers, puis la carte d'ombre : une image un peu plus
+        // douce mais régulière vaut mieux qu'une image nette qui
+        // avance par saccades. Et si l'appareil suit largement
+        // (chargement des modèles terminé, village éclairci), la
+        // résolution remonte lentement vers son plafond au lieu de
+        // rester dégradée toute la soirée (voir villageQuality.ts).
         frameCount += 1;
-        frameEma = frameEma * 0.95 + Math.min(rawDt * 1000, 100) * 0.05;
-        if (frameCount > 120 && frameCount % 90 === 0 && frameEma > 27 && pixelRatio > 1) {
-          pixelRatio = Math.max(1, pixelRatio - 0.25);
-          renderer.setPixelRatio(pixelRatio);
-          resize();
-          frameEma = 16;
+        // Un trou d'arrière-plan (ou un gel) n'est pas une image
+        // lente : il ne doit pas polluer la moyenne et faire
+        // redescendre la résolution au retour.
+        if (rawDt <= 0.25) {
+          frameEma = frameEma * 0.95 + Math.min(rawDt * 1000, 100) * 0.05;
         }
-        const t = (now - clockStart) / 1000;
+        if (frameCount > 90 && frameCount % 60 === 0) {
+          const step = decideQualityStep({
+            frameEmaMs: frameEma,
+            pixelRatio,
+            pixelRatioCap,
+            shadowMapSize: sun.shadow.mapSize.x,
+            goodChecks: qualityGoodChecks,
+          });
+          qualityGoodChecks = step.goodChecks;
+          if (step.kind === "pixelRatio") {
+            pixelRatio = step.pixelRatio;
+            renderer.setPixelRatio(pixelRatio);
+            resize();
+            frameEma = 16;
+          } else if (step.kind === "shadowMap") {
+            applyShadowSize(step.shadowMapSize);
+            frameEma = 16;
+          }
+        }
+        sceneTime += dt;
+        const t = sceneTime;
         const p = propsRef.current;
         const target = LIGHT_PRESETS[p.lighting];
-        const k = reducedMotion ? 1 : 1 - Math.exp(-rawDt / 0.85);
+        // Fondu de lumière sur le dt plafonné : un changement de
+        // lumière survenu pendant l'arrière-plan se joue en fondu au
+        // retour, pas en demi-saut d'un coup.
+        const k = reducedMotion ? 1 : 1 - Math.exp(-dt / 0.85);
         current.bg.lerp(target.bg, k);
         current.fog.lerp(target.fog, k);
         current.hemiSky.lerp(target.hemiSky, k);
@@ -1814,8 +2006,9 @@ export function Village3D(props: Village3DProps) {
         fireflyMat.opacity = current.firefly * 0.95;
         fireflies.visible = current.firefly > 0.02;
         well.water.material instanceof THREE.MeshStandardMaterial &&
-          (well.water.material.emissiveIntensity = 0.3 + current.lampGlow * 0.45 + Math.sin(t * 1.7) * 0.06);
-        pondShine.position.x = -0.25 + Math.sin(t * 0.35) * 0.16;
+          (well.water.material.emissiveIntensity =
+            0.3 + current.lampGlow * 0.45 + (reducedMotion ? 0 : Math.sin(t * 1.7) * 0.06));
+        pondShine.position.x = -0.25 + (reducedMotion ? 0 : Math.sin(t * 0.35) * 0.16);
         (pondShine.material as THREE.MeshBasicMaterial).opacity = 0.22 + current.star * 0.18;
 
         if (!reducedMotion) {
@@ -1871,11 +2064,17 @@ export function Village3D(props: Village3DProps) {
         });
 
         // maisons : échelle douce, fenêtres, fumée
+        const paneLit = current.windowGlow > 0.4;
         for (const house of houses.values()) {
-          house.scaleCurrent = lerp(house.scaleCurrent, house.scaleTarget, 1 - Math.exp(-dt * 9));
+          // Maison désignée qui grossit : en mouvement réduit, la
+          // taille change d'un coup, sans glissement.
+          house.scaleCurrent = reducedMotion
+            ? house.scaleTarget
+            : lerp(house.scaleCurrent, house.scaleTarget, 1 - Math.exp(-dt * 9));
           house.group.scale.setScalar(house.scaleCurrent);
           house.paneMat.emissiveIntensity = house.alive ? current.windowGlow : 0;
-          house.paneMat.color.set(house.alive && current.windowGlow > 0.4 ? "#ffd98a" : "#9fb8c4");
+          const paneColor = house.alive && paneLit ? PANE_LIT : PANE_DAY;
+          if (!house.paneMat.color.equals(paneColor)) house.paneMat.color.copy(paneColor);
           house.lanternPaneMat.emissiveIntensity = house.alive ? current.lampGlow * 1.7 : 0;
           house.lanternGlow.material.opacity = house.alive ? current.lampGlow * 0.72 : 0;
           house.lanternGlow.visible = house.alive && current.lampGlow > 0.02;
@@ -1889,7 +2088,7 @@ export function Village3D(props: Village3DProps) {
               }
               return;
             }
-            const cycle = (t * 0.13 + i / 3 + house.phase) % 1;
+            const cycle = smokePuffPhase(t, i, house.smoke.length, house.phase);
             puff.position.set(0.29 + cycle * 0.34, 1.28 + cycle * 0.85, -0.13 - cycle * 0.1);
             const s = 0.16 + cycle * 0.52;
             puff.scale.set(s, s, 1);
@@ -1906,12 +2105,22 @@ export function Village3D(props: Village3DProps) {
            puis sépare les corps après : aucun personnage n'en
            traverse un autre. */
         const chatPairs = social.prepare(tokens, rawDt, reducedMotion);
-        const nextChatSignature = chatPairs.map((pair) => `${pair.aId}:${pair.bId}`).join("|");
+        // Signature des paires en discussion, construite sans tableau
+        // intermédiaire (map+join allouaient à chaque image, y compris
+        // la nuit où personne ne discute : signature vide, zéro coût).
+        let nextChatSignature = "";
+        for (const pair of chatPairs) {
+          nextChatSignature += `${pair.aId}:${pair.bId}|`;
+        }
         if (nextChatSignature !== chatSignature) {
           chatSignature = nextChatSignature;
           p.onChatChange?.(chatPairs);
         }
-        const chattingIds = new Set(chatPairs.flatMap((pair) => [pair.aId, pair.bId]));
+        chattingIds.clear();
+        for (const pair of chatPairs) {
+          chattingIds.add(pair.aId);
+          chattingIds.add(pair.bId);
+        }
         for (const character of tokens.values()) {
           character.update({
             dt: rawDt,
@@ -1927,6 +2136,10 @@ export function Village3D(props: Village3DProps) {
           });
         }
         social.resolve(tokens, rawDt, reducedMotion);
+        if (p.onMovement || p.onTokenScreen) {
+          tokenById.clear();
+          for (const token of p.tokens) tokenById.set(token.id, token);
+        }
         if (p.onMovement) {
           // Pas ambiants : on transmet la marche telle qu'elle vient
           // d'être simulée — vitesse réelle, présence à la porte,
@@ -1934,7 +2147,6 @@ export function Village3D(props: Village3DProps) {
           // en chemin, ses pas aussi), position dans l'image pour
           // la stéréo et la proximité. Le fantôme est transmis
           // comme tel : il flotte, le planificateur le taira.
-          const tokenById = new Map(p.tokens.map((token) => [token.id, token]));
           const sources: MovementSoundSource[] = [];
           for (const [id, character] of tokens) {
             const token = tokenById.get(id);
@@ -1959,7 +2171,7 @@ export function Village3D(props: Village3DProps) {
         }
         if (p.onTokenScreen) {
           for (const [id, character] of tokens) {
-            const token = p.tokens.find((tk) => tk.id === id);
+            const token = tokenById.get(id);
             if (token?.visible && (token.awake || chattingIds.has(id))) {
               projectV.copy(character.anchorWorld());
               projectV.project(camera);
@@ -1969,6 +2181,25 @@ export function Village3D(props: Village3DProps) {
         }
 
         renderer.render(scene, camera);
+        // Compteurs de rendu, invisibles, posés sur le conteneur
+        // (aria-hidden) toutes les ~30 images : draw calls et
+        // triangles réels de la dernière image (passe d'ombre
+        // comprise), taille de la carte d'ombre, résolution de
+        // rendu, maisons et personnages présents. C'est la mesure
+        // qui sert aux passages de fluidité — jamais une estimation
+        // — et elle ne coûte qu'une écriture DOM par demi-seconde.
+        if (frameCount % 30 === 0) {
+          const info = renderer.info.render;
+          container.dataset.village3dStats = JSON.stringify({
+            calls: info.calls,
+            triangles: info.triangles,
+            shadowMap: sun.shadow.mapSize.x,
+            pixelRatio: Math.round(pixelRatio * 100) / 100,
+            houses: houses.size,
+            tokens: tokens.size,
+            lighting: p.lighting,
+          });
+        }
       } catch {
         failed = true;
         cancelAnimationFrame(raf);
@@ -1980,6 +2211,8 @@ export function Village3D(props: Village3DProps) {
     return () => {
       cancelAnimationFrame(raf);
       observer.disconnect();
+      dprQuery?.removeEventListener("change", onDprChange);
+      reducedMotionQuery.removeEventListener("change", onReducedMotionChange);
       syncRef.current = null;
       // Plus de scène, plus de bulles : le village vectoriel de
       // secours ne doit pas garder une discussion orpheline.
@@ -1988,6 +2221,7 @@ export function Village3D(props: Village3DProps) {
       propsRef.current.onMovement?.([]);
       renderer.domElement.removeEventListener("webglcontextlost", onContextLost);
       scene.traverse((obj) => {
+        if (obj instanceof THREE.InstancedMesh) obj.dispose();
         if (obj instanceof THREE.Mesh || obj instanceof THREE.Points) {
           obj.geometry.dispose();
           const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
@@ -1998,6 +2232,10 @@ export function Village3D(props: Village3DProps) {
       });
       Object.values(tex).forEach((t) => t.dispose());
       renderer.dispose();
+      // Libère le contexte WebGL lui-même : entrées/sorties répétées
+      // table ↔ projection ↔ placement ne doivent pas accumuler de
+      // contextes vivants (le navigateur en plafonne le nombre).
+      renderer.forceContextLoss();
       renderer.domElement.remove();
     };
     // La scène vit toute la durée de l'écran ; les données arrivent par
